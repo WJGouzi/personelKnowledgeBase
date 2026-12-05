@@ -1,0 +1,1597 @@
+# 2026-12-04T04:26:17.028Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from sqlalchemy import func, select
++from sqlalchemy import delete, func, select
+@@
+     Route,
++    SectionCard,
+@@
+     def _nas_error(exc: BaseException) -> HTTPException:
+         message = str(exc) if str(exc) else type(exc).__name__
+-        return HTTPException(400, f"NAS 操作失败：{message}")
++        return HTTPException(503 if isinstance(exc, (RuntimeError, OSError)) else 400,
++                             f"NAS 操作失败：{message}")
+*** End Patch
+
+# 2026-12-04T04:27:20.205Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+     def source_state(source_id: str, body: SourceState):
+@@
+         wiki_files.safe_sync()
+         return result
++
++    @app.delete("/api/sources/{source_id}")
++    def delete_source(source_id: str):
++        """Remove a source and its generated knowledge, retaining unrelated human files."""
++        storage.check()
++        with storage.lock, transaction(factory) as session:
++            source = session.scalar(select(Source).where(Source.id == source_id).with_for_update())
++            if not source:
++                raise HTTPException(404, "来源不存在")
++            versions = list(session.scalars(select(Version).where(Version.source_id == source_id)))
++            version_ids = {version.id for version in versions}
++            chunks = list(session.scalars(select(Chunk).where(Chunk.source_id == source_id)))
++            vector_ids = {}
++            for chunk in chunks:
++                if chunk.embedding_space:
++                    vector_ids.setdefault(chunk.embedding_space, []).append(chunk.id)
++            card_ids = set(session.scalars(select(SectionCard.id).where(SectionCard.source_id == source_id)))
++            reviews = [
++                row for row in session.scalars(select(Review)) if source_id in row.source_ids
++            ]
++            review_ids = {row.id for row in reviews}
++            affected_wikis = [
++                page for page in session.scalars(select(Wiki))
++                if any(item.get("source_id") == source_id for item in page.evidence)
++                or (policy := session.get(Setting, f"wiki_policy:{page.id}"))
++                and source_id in policy.value.get("source_ids", [])
++            ]
++            removed_wiki_ids = set()
++            refreshed_wiki_ids = set()
++            for page in affected_wikis:
++                policy = session.get(Setting, f"wiki_policy:{page.id}")
++                remaining_sources = [
++                    sid for sid in (policy.value.get("source_ids", []) if policy else [])
++                    if sid != source_id
++                ]
++                remaining_cards = [
++                    cid for cid in (policy.value.get("card_ids", []) if policy else [])
++                    if cid not in card_ids
++                ]
++                page.evidence = [
++                    item for item in page.evidence if item.get("source_id") != source_id
++                ]
++                page.history = [
++                    {**entry, "evidence": [item for item in entry.get("evidence", [])
++                                           if item.get("source_id") != source_id]}
++                    for entry in page.history
++                ]
++                if policy:
++                    policy.value = {**policy.value, "source_ids": remaining_sources,
++                                    "card_ids": remaining_cards}
++                if not page.manually_edited and not remaining_sources and not remaining_cards:
++                    removed_wiki_ids.add(page.id)
++                    if policy:
++                        session.delete(policy)
++                    session.delete(page)
++                else:
++                    page.status = "stale"
++                    if not page.manually_edited:
++                        page.content = ""
++                        refreshed_wiki_ids.add(page.id)
++
++            answers = [
++                answer for answer in session.scalars(select(Answer))
++                if any(item.get("source_id") == source_id for item in answer.evidence)
++            ]
++            answer_ids = {answer.id for answer in answers}
++            if answer_ids:
++                session.execute(delete(Feedback).where(Feedback.answer_id.in_(answer_ids)))
++                session.execute(delete(AnswerContext).where(AnswerContext.answer_id.in_(answer_ids)))
++                session.execute(delete(Answer).where(Answer.id.in_(answer_ids)))
++
++            affected_job_ids = {
++                job.id for job in session.scalars(select(Job))
++                if (job.kind in {"ingest", "embedding", "source_wiki"} and job.target_id in version_ids)
++                or (job.kind == "compare" and job.target_id in review_ids)
++                or (job.kind == "wiki" and job.target_id in removed_wiki_ids | refreshed_wiki_ids)
++            }
++            running = session.scalars(select(Job).where(Job.id.in_(affected_job_ids), Job.status == "running")).first() if affected_job_ids else None
++            if running:
++                raise HTTPException(409, "关联任务正在执行，请等待完成后删除")
++            if affected_job_ids:
++                session.execute(delete(ModelExecution).where(ModelExecution.job_id.in_(affected_job_ids)))
++                session.execute(delete(Job).where(Job.id.in_(affected_job_ids)))
++            if review_ids:
++                session.execute(delete(Review).where(Review.id.in_(review_ids)))
++
++            setting_names = [
++                row.name for row in session.scalars(select(Setting))
++                if row.name.startswith((f"source_wiki:{source_id}", f"source_wiki_error:{source_id}"))
++                or any(row.name.startswith(prefix + vid) for vid in version_ids
++                       for prefix in ("source_wiki_progress:", "section_relations:", "embedding_error:"))
++                or any(row.name == f"comparison_coverage:{rid}" for rid in review_ids)
++                or row.name in {f"wiki_policy:{wid}" for wid in removed_wiki_ids}
++            ]
++            if setting_names:
++                session.execute(delete(Setting).where(Setting.name.in_(setting_names)))
++            for row in session.scalars(select(Setting).where(Setting.name.like("section_relations:%"))):
++                relations = row.value.get("relations", [])
++                kept = [relation for relation in relations
++                        if relation.get("source_id") != source_id
++                        and relation.get("card_id") not in card_ids]
++                if len(kept) != len(relations):
++                    row.value = {**row.value, "relations": kept}
++
++            catalog = session.get(Setting, "nas_catalog")
++            if catalog:
++                entries = dict(catalog.value.get("entries", {}))
++                for path, entry in entries.items():
++                    if entry.get("source_id") == source_id:
++                        entries[path] = {**entry, "status": "ignored", "source_id": None,
++                                         "imported_sha256": None}
++                catalog.value = {**catalog.value, "entries": entries}
++            managed = session.get(Setting, "nas_managed_paths")
++            managed_paths = [
++                path for path, owner in (managed.value.items() if managed else [])
++                if isinstance(owner, dict) and owner.get("source_id") == source_id
++            ]
++            if managed:
++                managed.value = {path: owner for path, owner in managed.value.items()
++                                 if path not in managed_paths
++                                 and not any(path.startswith(raw_path.rsplit("/", 1)[0] + "/")
++                                             for raw_path in managed_paths)}
++            session.execute(delete(SectionCard).where(SectionCard.source_id == source_id))
++            session.execute(delete(Chunk).where(Chunk.source_id == source_id))
++            session.execute(delete(Version).where(Version.source_id == source_id))
++            session.delete(source)
++            bump_revision(session)
++
++        cleanup_errors = []
++        for space, ids in vector_ids.items():
++            try:
++                index.delete(space, ids)
++            except Exception as error:
++                cleanup_errors.append(f"向量清理失败：{type(error).__name__}")
++        for relative in managed_paths:
++            try:
++                path = storage.resolve(relative)
++                path.unlink(missing_ok=True)
++                if path.parent.is_dir() and not any(path.parent.iterdir()):
++                    path.parent.rmdir()
++            except (OSError, RuntimeError, ValueError) as error:
++                cleanup_errors.append(f"原件副本清理失败：{type(error).__name__}")
++        try:
++            archive = storage.resolve(f".knowledgebase/{source_id}")
++            if archive.is_dir():
++                shutil.rmtree(archive)
++        except (OSError, RuntimeError, ValueError) as error:
++            cleanup_errors.append(f"版本快照清理失败：{type(error).__name__}")
++        wiki_files.safe_sync()
++        return {"source_id": source_id, "deleted": True,
++                "removed_answers": len(answer_ids), "removed_reviews": len(review_ids),
++                "affected_wikis": len(affected_wikis), "cleanup_errors": cleanup_errors}
+*** End Patch
+
+# 2026-12-04T04:34:37.806Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ import shutil
+ import subprocess
+ from contextlib import asynccontextmanager, nullcontext
++from pathlib import Path
+@@
+             managed = session.get(Setting, "nas_managed_paths")
+@@
+             if managed:
+                 managed.value = {path: owner for path, owner in managed.value.items()
+                                  if path not in managed_paths
+                                  and not any(path.startswith(raw_path.rsplit("/", 1)[0] + "/")
+                                              for raw_path in managed_paths)}
++            origin = Path(source.origin)
++            if origin.is_absolute() and origin.is_relative_to(storage.root.resolve() / "raw"):
++                relative = str(origin.relative_to(storage.root.resolve()))
++                tombstones = session.get(Setting, "nas_deleted_paths")
++                value = dict(tombstones.value) if tombstones else {}
++                value[relative] = max(versions, key=lambda row: row.number).checksum if versions else ""
++                if tombstones:
++                    tombstones.value = value
++                else:
++                    session.add(Setting(name="nas_deleted_paths", value=value))
+*** End Patch
+
+# 2026-12-04T04:41:10.473Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.workflow import SYSTEM_RULES, Workflow, evidence_text, validate_citations
++from kb.wiki_links import resolve_links
+@@
+     @app.get("/api/wiki/{wiki_id}")
+     def wiki_detail(wiki_id: str):
+         with factory() as session:
+             row = session.get(Wiki, wiki_id)
+             if not row:
+                 raise HTTPException(404, "Wiki 不存在")
+             return record(row)
++
++    @app.get("/api/wiki/{wiki_id}/links")
++    def wiki_links(wiki_id: str):
++        with factory() as session:
++            page = session.get(Wiki, wiki_id)
++            if not page or page.status == "archived":
++                raise HTTPException(404, "主题不存在")
++            pages = list(session.scalars(select(Wiki).where(Wiki.status != "archived")))
++            by_id = {item.id: item for item in pages}
++            links = resolve_links(pages)
++            return {
++                "outgoing": [{"id": target, "title": by_id[target].title}
++                             for source, target in links if source == wiki_id],
++                "backlinks": [{"id": source, "title": by_id[source].title}
++                              for source, target in links if target == wiki_id],
++            }
+*** End Patch
+
+# 2026-12-04T04:43:59.166Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+             managed_paths = [
+                 path for path, owner in (managed.value.items() if managed else [])
+                 if isinstance(owner, dict) and owner.get("source_id") == source_id
+             ]
++            if catalog and managed_paths:
++                entries = dict(catalog.value.get("entries", {}))
++                for path in managed_paths:
++                    entries.pop(path, None)
++                catalog.value = {**catalog.value, "entries": entries}
+@@
+         for relative in managed_paths:
+             try:
+                 path = storage.resolve(relative)
+                 path.unlink(missing_ok=True)
++                if source.kind == "url":
++                    path.with_name("origin.json").unlink(missing_ok=True)
+                 if path.parent.is_dir() and not any(path.parent.iterdir()):
+                     path.parent.rmdir()
+*** End Patch
+
+# 2026-12-04T04:45:27.954Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+         wiki_files.safe_sync()
+         return {"source_id": source_id, "deleted": True,
+                 "removed_answers": len(answer_ids), "removed_reviews": len(review_ids),
+                 "affected_wikis": len(affected_wikis), "cleanup_errors": cleanup_errors}
++
++    nas_manager.delete_source = delete_source
+*** End Patch
+
+# 2026-12-04T04:46:42.709Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+                 entries = dict(catalog.value.get("entries", {}))
+                 for path, entry in entries.items():
+                     if entry.get("source_id") == source_id:
+-                        entries[path] = {**entry, "status": "ignored", "source_id": None,
+-                                         "imported_sha256": None}
++                        if entry.get("status") == "missing":
++                            entries.pop(path)
++                        else:
++                            entries[path] = {**entry, "status": "ignored", "source_id": None,
++                                             "imported_sha256": None}
+*** End Patch
+
+# 2026-12-04T04:48:59.663Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-                for path, entry in entries.items():
++                for path, entry in list(entries.items()):
+*** End Patch
+
+# 2026-12-04T04:49:21.413Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.workflow import SYSTEM_RULES, Workflow, evidence_text, validate_citations
++from kb.workflow import SYSTEM_RULES, Workflow, evidence_text, validate_answer_citations
+@@
+-                    validate_citations(content, evidence)
++                    validate_answer_citations(content, evidence)
+*** End Patch
+
+# 2026-12-04T04:50:26.208Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.workflow import SYSTEM_RULES, Workflow, evidence_text, validate_answer_citations
++from kb.workflow import SYSTEM_RULES, Workflow, evidence_text, validate_answer_citations, validate_citations
+*** End Patch
+
+# 2026-12-04T05:32:11.849Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.categories import install_categories, require_category, source_scope
++from kb.cleanup import SourceCleanup
+@@
+     workflow = Workflow(factory, storage, gateway, index, retriever)
+     wiki_files = WikiFiles(factory, storage)
++    cleanup_manager = SourceCleanup(factory, storage, index, wiki_files)
+     workflow.wiki_files = wiki_files
++    workflow.cleanup_manager = cleanup_manager
+@@
+     app.state.factory, app.state.workflow, app.state.storage = factory, workflow, storage
+     app.state.gateway, app.state.retriever = gateway, retriever
++    app.state.cleanup_manager = cleanup_manager
+@@
+             session.execute(delete(Version).where(Version.source_id == source_id))
+             session.delete(source)
++            cleanup_manager.enqueue(session, source_id, vector_ids, managed_paths, source.kind == "url")
+             bump_revision(session)
+ 
+-        cleanup_errors = []
+-        for space, ids in vector_ids.items():
+-            try:
+-                index.delete(space, ids)
+-            except Exception as error:
+-                cleanup_errors.append(f"向量清理失败：{type(error).__name__}")
+-        for relative in managed_paths:
+-            try:
+-                path = storage.resolve(relative)
+-                path.unlink(missing_ok=True)
+-                if source.kind == "url":
+-                    path.with_name("origin.json").unlink(missing_ok=True)
+-                if path.parent.is_dir() and not any(path.parent.iterdir()):
+-                    path.parent.rmdir()
+-            except (OSError, RuntimeError, ValueError) as error:
+-                cleanup_errors.append(f"原件副本清理失败：{type(error).__name__}")
+-        try:
+-            archive = storage.resolve(f".knowledgebase/{source_id}")
+-            if archive.is_dir():
+-                shutil.rmtree(archive)
+-        except (OSError, RuntimeError, ValueError) as error:
+-            cleanup_errors.append(f"版本快照清理失败：{type(error).__name__}")
+-        wiki_files.safe_sync()
++        cleanup = cleanup_manager.retry(source_id)[0]
+         return {"source_id": source_id, "deleted": True,
+                 "removed_answers": len(answer_ids), "removed_reviews": len(review_ids),
+-                "affected_wikis": len(affected_wikis), "cleanup_errors": cleanup_errors}
++                "affected_wikis": len(affected_wikis), **cleanup}
+ 
+     nas_manager.delete_source = delete_source
++
++    @app.get("/api/cleanup")
++    def pending_cleanup():
++        return cleanup_manager.pending()
++
++    @app.post("/api/cleanup/retry")
++    def retry_cleanup():
++        return cleanup_manager.retry()
+*** End Patch
+
+# 2026-12-04T05:35:15.114Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-        with storage.lock, transaction(factory) as session:
++        with cleanup_manager.lock, storage.lock, transaction(factory) as session:
+*** End Patch
+
+# 2026-12-04T05:35:22.741Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-        with cleanup_manager.lock, storage.lock, transaction(factory) as session:
++        with storage.lock, transaction(factory) as session:
+@@
+     def delete_source(source_id: str):
+         """Remove a source and its generated knowledge, retaining unrelated human files."""
+         storage.check()
+-        with storage.lock, transaction(factory) as session:
++        with cleanup_manager.lock, storage.lock, transaction(factory) as session:
+*** End Patch
+
+# 2026-12-04T05:35:30.890Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-        cleanup = cleanup_manager.retry(source_id)[0]
++        cleanup_results = cleanup_manager.retry(source_id)
++        cleanup = cleanup_results[0] if cleanup_results else {
++            "source_id": source_id, "pending": False, "cleanup_errors": []
++        }
+*** End Patch
+
+# 2026-12-04T05:41:33.471Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+                 or any(row.name == f"comparison_coverage:{rid}" for rid in review_ids)
+                 or row.name in {f"wiki_policy:{wid}" for wid in removed_wiki_ids}
++                or (row.name.startswith("relation_review:") and
++                    (row.value.get("source_id") == source_id or row.value.get("card_id") in card_ids))
+*** End Patch
+
+# 2026-12-04T05:42:44.757Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+     WikiCreate,
++    WikiFileImportDecision,
+     WikiUpdate,
+@@
+     @app.get("/api/wiki/trash")
+     def wiki_trash():
+@@
+             return [
+                 record(row)
+*** End Patch
+
+# 2026-12-04T05:42:52.251Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-    @app.get("/api/wiki/trash")
++    @app.get("/api/wiki/file-imports")
++    def wiki_file_imports():
++        return wiki_files.imports()
++
++    @app.post("/api/wiki/file-imports/scan")
++    def scan_wiki_file_imports():
++        wiki_files.sync()
++        return wiki_files.imports()
++
++    @app.post("/api/wiki/file-imports/{wiki_id}/decide")
++    def decide_wiki_file_import(wiki_id: str, body: WikiFileImportDecision):
++        return wiki_files.decide_import(wiki_id, body.sha256, body.revision,
++                                        body.status == "accepted")
++
++    @app.get("/api/wiki/trash")
+*** End Patch
+
+# 2026-12-04T05:42:59.503Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-                or row.name in {f"wiki_policy:{wid}" for wid in removed_wiki_ids}
++                or row.name in {f"wiki_policy:{wid}" for wid in removed_wiki_ids}
++                or row.name in {f"wiki_file_import:{page.id}" for page in affected_wikis}
+@@
+             row.status, row.manually_edited = "archived", True
+             row.revision += 1
++            pending_import = session.get(Setting, f"wiki_file_import:{wiki_id}")
++            if pending_import:
++                session.delete(pending_import)
+*** End Patch
+
+# 2026-12-04T06:02:57.313Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.workflow import SYSTEM_RULES, Workflow, evidence_text, validate_answer_citations, validate_citations
++from kb.workflow import SYSTEM_RULES, Workflow, evidence_text, validate_answer_citations, validate_citations, verify_answer_support
+@@
+                     validate_answer_citations(content, evidence)
++                    verify_answer_support(content, evidence, gateway, execution, body.model_id)
+*** End Patch
+
+# 2026-12-04T06:04:57.965Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.workflow import SYSTEM_RULES, Workflow, evidence_text, validate_answer_citations, validate_citations, verify_answer_support
+ from kb.wiki_links import resolve_links
++from kb.workflow import (
++    SYSTEM_RULES,
++    Workflow,
++    evidence_text,
++    validate_answer_citations,
++    validate_citations,
++    verify_answer_support,
++)
+*** End Patch
+
+# 2026-12-04T06:06:33.514Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+         evidence = results["evidence"]
+         model_id = None
++        support_checks = []
+@@
+-                    verify_answer_support(content, evidence, gateway, execution, body.model_id)
++                    support_checks = verify_answer_support(
++                        content, evidence, gateway, execution, body.model_id
++                    )
+@@
+                 "connection_id": actual.get("connection_id"),
++                "support_checks": support_checks,
+*** End Patch
+
+# 2026-12-04T07:06:24.112Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.database import (
++from kb.database import (
++    EvidenceSnapshot,
+@@
+         evidence = results["evidence"]
+         model_id = None
+         support_checks = []
++        answer_state = "verified"
+         if not evidence:
+             content = "没有找到足够的有效证据，请调整问题或补充资料。"
++            answer_state = "no_evidence"
+@@
+             except ConfigurationError as error:
+                 content = "尚未配置可用问答模型；以下为真实检索证据，未生成模型答案。"
++                answer_state = "unconfigured"
+                 results["warnings"].append(str(error))
+@@
+                     support_checks = verify_answer_support(
+                         content, evidence, gateway, execution, body.model_id
+                     )
++                except ValueError as error:
++                    content = "这次模型回答未通过证据核验，已隐藏。下方保留检索到的原文，请核对或换一种问法。"
++                    model_id = None
++                    answer_state = "verification_failed"
++                    results["warnings"].append(str(error))
+                 except (ProviderError, ConfigurationError) as error:
+                     content = "模型回答未成功生成；以下原文证据仍可查看，请核对或重新提问。"
+                     model_id = None
++                    answer_state = "model_error"
+                     results["warnings"].append(str(error))
+@@
+                 "connection_id": actual.get("connection_id"),
++                "answer_state": answer_state,
+                 "support_checks": support_checks,
+@@
+     def answers():
+         with factory() as session:
+             current = revision(session)
++            rows = list(session.execute(
++                select(Answer, AnswerContext)
++                .outerjoin(AnswerContext)
++                .order_by(Answer.created_at.desc())
++                .limit(50)
++            ))
++            snapshot = EvidenceSnapshot(session, [answer.evidence for answer, _ in rows])
+             return [
+                 {
+                     **record(answer),
+                     **(context.details if context else {}),
+                     "updated_sources": answer.corpus_revision != current,
+-                    "evidence_valid": verify_evidence(session, answer.evidence),
++                    "evidence_valid": snapshot.verify(answer.evidence),
+                 }
+-                for answer, context in session.execute(
+-                    select(Answer, AnswerContext)
+-                    .outerjoin(AnswerContext)
+-                    .order_by(Answer.created_at.desc())
+-                    .limit(50)
+-                )
++                for answer, context in rows
+             ]
+*** End Patch
+
+# 2026-12-04T07:11:21.124Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+     @app.post("/api/search")
+     def search(body: SearchRequest):
+-        return retriever.search(**body.model_dump())
++        parameters = body.model_dump()
++        if credential_query(body.query):
++            parameters["mode"] = "keyword"
++        result = retriever.search(**parameters)
++        if credential_query(body.query):
++            result["warnings"].append("凭据相关检索只在本地执行，不发送给模型平台。")
++        return result
+@@
+         if body.historical:
+             raise ValueError("历史模式仅提供检索，避免历史证据被当作当前有效结论")
+         execution = gateway.capture(overrides={"chat": body.model_id})
+-        results = retriever.search(**body.model_dump(exclude={"model_id"}), execution=execution)
++        local_only = credential_query(body.query)
++        parameters = body.model_dump(exclude={"model_id"})
++        if local_only:
++            parameters["mode"] = "keyword"
++        results = retriever.search(**parameters, execution=execution)
+@@
+-        if not evidence:
++        if local_only:
++            content = "此问题涉及密码或密钥，已改用本地关键词检索，未向模型平台发送问题或原文。请在下方自行核对来源。"
++            answer_state = "local_sensitive"
++        elif not evidence:
+*** End Patch
+
+# 2026-12-04T07:11:32.718Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ def record(row, exclude=()):
+@@
+     }
++
++
++def credential_query(query: str) -> bool:
++    """Keep credential lookups on the local keyword path."""
++    return bool(re.search(
++        r"密码|口令|密钥|凭据|私钥|验证码|password|passphrase|credential|secret|"
++        r"api[\s_-]*key|access[\s_-]*key|private[\s_-]*key|token",
++        query,
++        re.IGNORECASE,
++    ))
+*** End Patch
+
+# 2026-12-04T07:11:43.688Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-        if local_only:
+-            content = "此问题涉及密码或密钥，已改用本地关键词检索，未向模型平台发送问题或原文。请在下方自行核对来源。"
+-            answer_state = "local_sensitive"
+-        elif not evidence:
++        if not evidence:
+             content = "没有找到足够的有效证据，请调整问题或补充资料。"
+             answer_state = "no_evidence"
++        elif local_only:
++            content = "此问题涉及密码或密钥，已改用本地关键词检索，未向模型平台发送问题或原文。请在下方自行核对来源。"
++            answer_state = "local_sensitive"
+*** End Patch
+
+# 2026-12-04T07:12:22.791Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-                    validate_answer_citations(content, evidence)
+-                    support_checks = verify_answer_support(
+-                        content, evidence, gateway, execution, body.model_id
+-                    )
++                    try:
++                        validate_answer_citations(content, evidence)
++                        support_checks = verify_answer_support(
++                            content, evidence, gateway, execution, body.model_id
++                        )
++                    except ValueError as first_error:
++                        content, model_id = gateway.complete(
++                            "chat",
++                            [
++                                {"role": "system", "content": SYSTEM_RULES},
++                                {"role": "user", "content": (
++                                    "上一稿未通过证据核验，请重写为简短的逐条回答。"
++                                    "每条事实独立成行并在句末标注原文编号；不要写无引用的标题、引导语或总结。"
++                                    "不能依据原文直接证明的内容只写‘证据不足’，不要推测。"
++                                    "尽量沿用原文的主体、动作、条件和数字。"
++                                    f"\n问题：{body.query}\n首次失败原因：{first_error}"
++                                    f"\n上一稿：{content}\n原文证据：\n{evidence_text(evidence)}"
++                                )},
++                            ],
++                            body.model_id,
++                            execution=execution,
++                        )
++                        validate_answer_citations(content, evidence)
++                        support_checks = verify_answer_support(
++                            content, evidence, gateway, execution, body.model_id
++                        )
+*** End Patch
+
+# 2026-12-04T07:55:18.486Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ import re
+ import secrets
+ import shutil
+ import subprocess
++from queue import Queue
+ from contextlib import asynccontextmanager, nullcontext
+ from pathlib import Path
++from threading import Thread
+@@
+-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
++from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+@@
+ from kb.config import Settings
++from kb.credentials import local_credential_answer
+*** End Patch
+
+# 2026-12-04T07:56:05.548Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-    @app.post("/api/ask")
+-    def ask(body: AskRequest):
++    def perform_ask(body: AskRequest, report=None):
++        def progress(stage, label, detail=""):
++            if report:
++                report({"stage": stage, "label": label, "detail": detail})
++
+         if body.historical:
+             raise ValueError("历史模式仅提供检索，避免历史证据被当作当前有效结论")
+         execution = gateway.capture(overrides={"chat": body.model_id})
+         local_only = credential_query(body.query)
+         parameters = body.model_dump(exclude={"model_id"})
+         if local_only:
+             parameters["mode"] = "keyword"
++        progress("search", "正在检索有效原文", "凭据问题只在本地进行关键词检索" if local_only else "按所选分类和检索方式查找来源")
+         results = retriever.search(**parameters, execution=execution)
+         evidence = results["evidence"]
++        progress("evidence", "原文检索完成", f"找到 {len(evidence)} 个片段，来自 {len({item['source_id'] for item in evidence})} 份资料")
+         model_id = None
+@@
+         if not evidence:
+             content = "没有找到足够的有效证据，请调整问题或补充资料。"
+             answer_state = "no_evidence"
+         elif local_only:
+-            content = "此问题涉及密码或密钥，已改用本地关键词检索，未向模型平台发送问题或原文。请在下方自行核对来源。"
++            progress("local", "正在核对账号与主机", "仅依据原文明确对应的记录作答，不调用模型平台")
++            content = local_credential_answer(body.query, evidence)
+             answer_state = "local_sensitive"
+@@
+                 for card in results.get("sections", []):
+@@
+                     wiki_context.append(f"章节知识（自动整理，须核对原文）：{card['title']}\n{text}")
+                 try:
++                    progress("generate", "正在生成带引用的回答", "模型会基于检索到的原文作答")
+                     content, model_id = gateway.complete(
+@@
+                     )
+                     try:
++                        progress("verify", "正在逐条核验回答", "检查引用、主体、条件与原文短引文")
+                         validate_answer_citations(content, evidence)
+@@
+                     except ValueError as first_error:
++                        progress("rewrite", "首次核验未通过，正在重写", "未通过核验的草稿不会显示")
+                         content, model_id = gateway.complete(
+@@
+                 except (ProviderError, ConfigurationError) as error:
+@@
+                     results["warnings"].append(str(error))
++        progress("save", "正在确认来源版本", "保存前再次检查证据仍然有效")
+         with transaction(factory) as session:
+@@
+                 "wiki": [
+                     {"id": page["id"], "title": page["title"]} for page in results.get("wiki", [])
+                 ],
+             }
++
++    @app.post("/api/ask")
++    def ask(body: AskRequest):
++        return perform_ask(body)
++
++    @app.post("/api/ask/stream")
++    def ask_stream(body: AskRequest):
++        events = Queue()
++
++        def run():
++            try:
++                result = perform_ask(body, lambda event: events.put({"type": "progress", **event}))
++                events.put({"type": "result", "data": result})
++            except Exception as error:
++                message = error.detail if isinstance(error, HTTPException) else str(error)
++                events.put({"type": "error", "message": str(message)[:500]})
++            finally:
++                events.put(None)
++
++        def stream():
++            Thread(target=run, daemon=True).start()
++            while (event := events.get()) is not None:
++                yield json.dumps(event, ensure_ascii=False) + "\n"
++
++        return StreamingResponse(stream(), media_type="application/x-ndjson",
++                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+*** End Patch
+
+# 2026-12-04T07:59:03.473Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ import secrets
+ import shutil
+ import subprocess
+-from queue import Queue
+ from contextlib import asynccontextmanager, nullcontext
+ from pathlib import Path
++from queue import Queue
+*** End Patch
+
+# 2026-12-04T07:59:44.630Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
++from fastapi.encoders import jsonable_encoder
+@@
+-                yield json.dumps(event, ensure_ascii=False) + "\n"
++                yield json.dumps(jsonable_encoder(event), ensure_ascii=False) + "\n"
+*** End Patch
+
+# 2026-12-04T08:33:12.661Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from queue import Queue
+ from threading import Thread
++from uuid import UUID
+@@
+-        parameters = body.model_dump(exclude={"model_id"})
++        parameters = body.model_dump(exclude={"model_id", "conversation_id"})
+@@
+             details = {
++                "conversation_id": str(body.conversation_id) if body.conversation_id else None,
+                 "category_id": body.category_id,
+@@
+-    @app.get("/api/answers")
++    @app.get("/api/conversations/{conversation_id}/answers")
++    def conversation_answers(conversation_id: str):
++        try:
++            conversation_id = str(UUID(conversation_id))
++        except ValueError as error:
++            raise HTTPException(400, "无效的对话编号") from error
++        with factory() as session:
++            rows = list(session.execute(
++                select(Answer, AnswerContext)
++                .join(AnswerContext)
++                .where(AnswerContext.details["conversation_id"].as_string() == conversation_id)
++                .order_by(Answer.created_at, Answer.id)
++                .limit(200)
++            ))
++            snapshot = EvidenceSnapshot(session, [answer.evidence for answer, _ in rows])
++            current = revision(session)
++            return [{
++                **record(answer), **context.details,
++                "updated_sources": answer.corpus_revision != current,
++                "evidence_valid": snapshot.verify(answer.evidence),
++            } for answer, context in rows]
++
++    @app.get("/api/answers")
+*** End Patch
+
+# 2026-12-04T08:41:14.089Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+                 .join(AnswerContext)
+                 .where(AnswerContext.details["conversation_id"].as_string() == conversation_id)
+                 .order_by(Answer.created_at, Answer.id)
+-                .limit(200)
+             ))
+*** End Patch
+
+# 2026-12-04T14:47:19.718Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.credentials import local_credential_answer
++from kb.credentials import local_credential_answer, username_evidence, username_lookup_query
+@@
+     def search(body: SearchRequest):
+         parameters = body.model_dump()
+-        if credential_query(body.query):
++        local_only = credential_query(body.query) or username_lookup_query(body.query)
++        if local_only:
+             parameters["mode"] = "keyword"
+         result = retriever.search(**parameters)
+-        if credential_query(body.query):
++        if username_lookup_query(body.query):
++            result["evidence"] = username_evidence(body.query, result["evidence"])
++            result["wiki"] = []
++            result["sections"] = []
++        if local_only:
+             result["warnings"].append("凭据相关检索只在本地执行，不发送给模型平台。")
+@@
+-        local_only = credential_query(body.query)
++        local_only = credential_query(body.query) or username_lookup_query(body.query)
+@@
+         results = retriever.search(**parameters, execution=execution)
++        if username_lookup_query(body.query):
++            results["evidence"] = username_evidence(body.query, results["evidence"])
++            results["wiki"] = []
++            results["sections"] = []
+         evidence = results["evidence"]
+*** End Patch
+
+# 2026-12-04T15:31:05.891Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+                                 "content": (
+-                                    f"问题：{body.query}\n\n证据：\n{evidence_text(evidence)}"
++                                    "请直接回答问题，最多四条简短事实；每条句末引用对应的原文编号。"
++                                    "只使用能在下列原文中定位的内容；不要写标题或扩展背景。"
++                                    f"\n问题：{body.query}\n\n证据：\n{evidence_text(evidence)}"
+*** End Patch
+
+# 2026-12-04T15:40:33.374Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-                                    "请直接回答问题，最多四条简短事实；每条句末引用对应的原文编号。"
++                                    "请直接回答问题，最多七条简短事实；流程问题按原文顺序覆盖主要阶段。"
++                                    "每条句末引用对应的原文编号。"
+*** End Patch
+
+# 2026-12-04T16:54:49.322Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+     @app.get("/api/answers")
+     def answers():
+@@
+                 for answer, context in rows
+             ]
+ 
++    @app.get("/api/answers/{answer_id}")
++    def answer_detail(answer_id: str):
++        with factory() as session:
++            answer = session.get(Answer, answer_id)
++            if not answer:
++                raise HTTPException(404, "回答不存在")
++            context = session.get(AnswerContext, answer_id)
++            snapshot = EvidenceSnapshot(session, [answer.evidence])
++            return {
++                **record(answer), **(context.details if context else {}),
++                "updated_sources": answer.corpus_revision != revision(session),
++                "evidence_valid": snapshot.verify(answer.evidence),
++            }
++
+@@
+-                record(row)
+-                for row in session.scalars(
+-                    select(Feedback).order_by(Feedback.created_at.desc()).limit(100)
++                {**record(row), "question": question}
++                for row, question in session.execute(
++                    select(Feedback, Answer.question).join(Answer)
++                    .order_by((Feedback.status != "pending"), Feedback.created_at.desc()).limit(100)
+@@
+-    @app.post("/api/wiki/{wiki_id}/suggestions/{position}/apply")
+-    def apply_suggestion(wiki_id: str, position: int, revision: int = Body(..., embed=True)):
++    def decide_suggestion(wiki_id: str, position: int, revision: int, accept: bool):
+@@
+             suggestion = wiki.history[position]
+             if suggestion.get("kind") != "suggestion":
+                 raise ValueError("选择的记录不是更新建议")
+-            if not verify_evidence(session, suggestion["evidence"]):
++            if suggestion.get("review_status"):
++                raise HTTPException(409, "该更新建议已经处理")
++            if accept and not verify_evidence(session, suggestion["evidence"]):
+                 raise HTTPException(409, "建议依赖来源已变化，需要重新生成")
+-            wiki.history = [
+-                *wiki.history,
+-                {
++            history = list(wiki.history)
++            history[position] = {**suggestion, "review_status": "accepted" if accept else "rejected"}
++            if accept:
++                history.append({
+                     "content": wiki.content,
+                     "evidence": wiki.evidence,
+                     "kind": "revision",
+                     "revision": wiki.revision,
+-                },
+-            ]
+-            wiki.content, wiki.evidence = suggestion["content"], suggestion["evidence"]
+-            wiki.status, wiki.manually_edited = "draft", True
++                })
++                wiki.content, wiki.evidence = suggestion["content"], suggestion["evidence"]
++                wiki.status, wiki.manually_edited = "draft", True
++            wiki.history = history
+@@
+         wiki_files.safe_sync()
+         return result
+ 
++    @app.post("/api/wiki/{wiki_id}/suggestions/{position}/apply")
++    def apply_suggestion(wiki_id: str, position: int, revision: int = Body(..., embed=True)):
++        return decide_suggestion(wiki_id, position, revision, accept=True)
++
++    @app.post("/api/wiki/{wiki_id}/suggestions/{position}/dismiss")
++    def dismiss_suggestion(wiki_id: str, position: int, revision: int = Body(..., embed=True)):
++        return decide_suggestion(wiki_id, position, revision, accept=False)
++
+@@
+     @app.get("/api/reviews")
+     def reviews():
+         with factory() as session:
+-            return [
+-                {
++            rows = list(session.scalars(select(Review).order_by(Review.created_at.desc())))
++            snapshot = EvidenceSnapshot(session, [row.evidence for row in rows if row.status == "pending"])
++            data = []
++            for row in rows:
++                job = session.scalar(
++                    select(Job).where(Job.kind == "compare", Job.target_id == row.id)
++                    .order_by(Job.created_at.desc()).limit(1)
++                )
++                data.append({
+                     **record(row),
+                     "needs_attention": row.status == "pending" and row.kind != "related",
++                    "can_confirm": row.status == "pending"
++                    and (not job or job.status not in {"queued", "running", "failed", "cancelled"})
++                    and (row.kind == "duplicate" and not row.evidence or snapshot.verify(row.evidence)),
+                     "impact": "确认只记录判断，不删除原件、不自动下线资料。",
+@@
+-                    "job": next(
+-                        (
+-                            record(j)
+-                            for j in session.scalars(
+-                                select(Job)
+-                                .where(Job.kind == "compare", Job.target_id == row.id)
+-                                .order_by(Job.created_at.desc())
+-                                .limit(1)
+-                            )
+-                        ),
+-                        None,
+-                    ),
+-                }
+-                for row in session.scalars(select(Review).order_by(Review.created_at.desc()))
+-            ]
++                    "job": record(job) if job else None,
++                })
++            return data
+*** End Patch
+
+# 2026-12-04T17:39:58.295Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+     @app.get("/api/feedback")
+     def feedback_list():
+         with factory() as session:
++            query = select(Feedback, Answer.question).join(Answer).order_by(Feedback.created_at.desc())
++            needs_review = (Feedback.status == "pending") & (Feedback.kind != "helpful")
++            pending = session.execute(query.where(needs_review)).all()
++            recent = session.execute(query.where(~needs_review).limit(100)).all()
+             return [
+                 {**record(row), "question": question}
+-                for row, question in session.execute(
+-                    select(Feedback, Answer.question).join(Answer)
+-                    .order_by((Feedback.status != "pending"), Feedback.created_at.desc()).limit(100)
+-                )
++                for row, question in [*pending, *recent]
+*** End Patch
+
+# 2026-12-05T04:44:50.640Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.experience import install_experience, processing_status
++from kb.evaluation import install_evaluation
+@@
+-                    .where(Source.active.is_(True), Version.status == "ready")
++                    .where(Source.available, Version.status == "ready")
+@@
+     def nas_scan():
+         try:
+             state = nas_manager.scan()
++            wiki_files.safe_sync()
+@@
+-    nas_manager.delete_source = delete_source
+-
+@@
+     def search(body: SearchRequest):
+@@
+         return result
++
++    install_evaluation(app, factory, search)
+@@
+             details = {
+@@
+                 "category_name": require_category(session, body.category_id).name if body.category_id else "全部分类",
++                "selected_sources": [
++                    {"id": source_id, "title": source.title if (source := session.get(Source, source_id)) else "资料已删除"}
++                    for source_id in dict.fromkeys(body.source_ids)
++                ],
+@@
+-                if not source or not source.active or not source.current_version_id:
++                if not source or not source.available or not source.current_version_id:
+@@
+-                if not source or not source.active:
++                if not source or not source.available:
+*** End Patch
+
+# 2026-12-05T05:15:16.473Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.storage import NASStorage
++from kb.source_catalog import install_source_catalog, source_detail
+@@
+-    @app.get("/api/sources")
++    install_source_catalog(app, factory, record)
++
++    @app.get("/api/sources")
+@@
+-                versions = list(
+-                    session.scalars(
+-                        select(Version)
+-                        .where(Version.source_id == source.id)
+-                        .order_by(Version.number.desc())
+-                    )
+-                )
+-                current = next(
+-                    (version for version in versions if version.id == source.current_version_id),
+-                    None,
+-                )
++                detail = source_detail(session, source, record)
++                versions = detail["versions"]
++                current = next((version for version in versions if version["id"] == source.current_version_id), None)
+@@
+-                        "versions": [record(version) for version in versions],
+-                        "status": current.status
+-                        if current
+-                        else (versions[0].status if versions else "empty"),
+-                        "chunks": session.scalar(
+-                            select(func.count())
+-                            .select_from(Chunk)
+-                            .where(Chunk.version_id == source.current_version_id)
+-                        ),
+-                        "processing": processing_status(session, source, current),
++                        **detail,
++                        "status": (current or (versions[0] if versions else {})).get("status", "empty"),
+@@
+             selected = version_id or source.current_version_id
++            version = session.get(Version, selected) if selected else session.scalar(
++                select(Version).where(Version.source_id == source.id).order_by(Version.number.desc()).limit(1)
++            )
++            if version_id and (not version or version.source_id != source_id):
++                raise HTTPException(404, "此资料没有所请求的版本")
+             return {
+                 "source": record(source),
++                "version": record(version) if version else None,
+@@
+-                        .where(Chunk.source_id == source_id, Chunk.version_id == selected)
++                        .where(Chunk.source_id == source_id, Chunk.version_id == (version.id if version else None))
+@@
+                         source = lookup.get(Source, version.source_id) if version else None
++                        job["source_id"] = source.id if source else None
+*** End Patch
+
+# 2026-12-05T05:18:48.668Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.experience import install_experience, processing_status
++from kb.experience import install_experience
+@@
+-from kb.wiki_links import resolve_links
++from kb.wiki_tools import install_wiki_tools, normalize_tags, note_quality
+@@
+     install_categories(app, factory, wiki_files)
++    install_wiki_tools(app, factory, record)
+@@
+                 category_id=body.category_id,
++                tags=normalize_tags(body.tags),
+@@
+                     "title": wiki.title,
++                    "tags": wiki.tags,
+@@
+             if body.title is not None:
+                 wiki.title = body.title
++            if body.tags is not None:
++                wiki.tags = normalize_tags(body.tags)
+@@
+-            links = resolve_links(pages)
++            links, issues = note_quality(session, pages)
+@@
+                 "backlinks": [{"id": source, "title": by_id[source].title}
+                               for source, target in links if target == wiki_id],
++                **issues.get(wiki_id, {"links": [], "invalid_evidence": []}),
+*** End Patch
+
+# 2026-12-05T05:24:55.278Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.experience import install_experience
++from kb.external_sync import SYNC_JOB, ExternalSynchronizer, install_external_sync, stop_scheduled
+@@
+     Connection,
++    ExternalSource,
+@@
+-    def save_source(stream, filename, origin, source_id=None, kind="file", category_id=None):
+-        with storage.lock, transaction(factory) as session:
++    def save_source(stream, filename, origin, source_id=None, kind="file", category_id=None, active_session=None):
++        with storage.lock, (nullcontext(active_session) if active_session is not None else transaction(factory)) as session:
+@@
+     nas_manager = NASManager(factory, storage, save_source, settings.max_upload_bytes)
++    workflow.external_sync = ExternalSynchronizer(factory, storage, settings, save_source)
++    install_external_sync(app, factory, record, settings)
+@@
+-            session.execute(delete(Version).where(Version.source_id == source_id))
++            for subscription in session.scalars(select(ExternalSource).where(ExternalSource.source_id == source_id)):
++                subscription.source_id, subscription.synced_version_id = None, None
++                subscription.status, subscription.enabled = "waiting", False
++                subscription.revision += 1
++                stop_scheduled(session, subscription.id)
++                session.execute(delete(Job).where(Job.kind == SYNC_JOB, Job.target_id == subscription.id,
++                                                   Job.status == "queued"))
++            session.execute(delete(Version).where(Version.source_id == source_id))
+@@
+                     elif job["kind"] == "wiki":
+                         wiki = lookup.get(Wiki, job["target_id"])
+                         job["title"] = wiki.title if wiki else "主题已不存在"
++                    elif job["kind"] == SYNC_JOB:
++                        subscription = lookup.get(ExternalSource, job["target_id"])
++                        job["title"] = subscription.url if subscription else "同步来源已不存在"
+*** End Patch
+
+# 2026-12-05T05:29:48.823Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-    def jobs():
++    def jobs(source_id: str | None = None):
+         with factory() as session:
++            query = select(Job, ModelExecution).outerjoin(ModelExecution)
++            if source_id:
++                query = query.where(Job.kind.in_(["ingest", "embedding", "source_wiki"]),
++                                    Job.target_id.in_(select(Version.id).where(Version.source_id == source_id)))
+             result = [
+@@
+-                    select(Job, ModelExecution)
+-                    .outerjoin(ModelExecution)
+-                    .order_by(Job.created_at.desc())
+-                    .limit(100)
++                    query.order_by(Job.created_at.desc(), Job.id.desc()).limit(100)
+*** End Patch
+
+# 2026-12-05T05:31:56.138Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-    install_evaluation(app, factory, search)
+-
+-    def perform_ask(body: AskRequest, report=None):
++    def perform_ask(body: AskRequest, report=None, persist=True):
+@@
+-            session.add(answer)
+-            session.flush()
++            if persist:
++                session.add(answer)
++                session.flush()
+@@
+-            session.add(AnswerContext(answer_id=answer.id, details=details))
++            if persist:
++                session.add(AnswerContext(answer_id=answer.id, details=details))
+             return {
+-                **record(answer),
++                **(record(answer) if persist else {"content": content, "evidence": evidence}),
+@@
+             }
++
++    install_evaluation(app, factory, search, lambda body: perform_ask(body, persist=False))
+*** End Patch
+
+# 2026-12-05T05:40:52.162Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+     @app.post("/api/search")
+     def search(body: SearchRequest):
++        return search_knowledge(body)
++
++    def search_knowledge(body: SearchRequest, tokenize_text=None):
+         parameters = body.model_dump()
++        if tokenize_text is not None:
++            parameters["tokenize_text"] = tokenize_text
+@@
+-    install_evaluation(app, factory, search, lambda body: perform_ask(body, persist=False))
++    install_evaluation(app, factory, search_knowledge, lambda body: perform_ask(body, persist=False))
+*** End Patch
+
+# 2026-12-05T09:39:06.188Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.answer_history import answer_history_status, compare_citation, history_evidence
+-
+ from kb.categories import install_categories, require_category, source_scope
+*** End Patch
+
+# 2026-12-05T09:46:18.456Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+     def perform_ask(body: AskRequest, report=None, persist=True):
+@@
+         execution = gateway.capture(overrides={"chat": body.model_id})
+         local_only = credential_query(body.query) or username_lookup_query(body.query)
+-        parameters = body.model_dump(exclude={"model_id", "conversation_id"})
++        parameters = body.model_dump(exclude={"model_id", "conversation_id", "follow_up_to"})
++        context_question = ""
+         if local_only:
+             parameters["mode"] = "keyword"
++        elif body.follow_up_to:
++            with factory() as session:
++                anchor_id = str(body.follow_up_to)
++                previous = session.get(Answer, anchor_id)
++                context = session.get(AnswerContext, anchor_id)
++                details = context.details if context else {}
++                if (not body.conversation_id or not previous or details.get("conversation_id") != str(body.conversation_id)):
++                    raise HTTPException(404, "本次对话中找不到所选的上一问")
++                if (details.get("answer_state") != "verified" or credential_query(previous.question)
++                        or username_lookup_query(previous.question)):
++                    raise ValueError("这条回答不能作为追问上下文，请直接输入完整问题")
++                if (details.get("category_id") != body.category_id
++                        or {item["id"] for item in details.get("selected_sources", [])} != set(body.source_ids)):
++                    raise ValueError("追问须使用原问题的资料范围，请恢复范围或独立提问")
++                root = details.get("follow_up_context") or previous.question
++                context_question = (root if root == previous.question else f"{root[:340]}\n{previous.question[:240]}")[:600]
++            parameters["query"] = f"{body.query}\n{context_question}"
++            progress("context", "正在理解追问", "用上一问理解指代，重新检索本轮可用的原文")
+@@
+-                                    f"\n问题：{body.query}\n\n证据：\n{evidence_text(evidence)}"
++                                    (f"\n上一问（仅用于理解指代）：{context_question}" if context_question else "")
++                                    + f"\n问题：{body.query}\n\n证据：\n{evidence_text(evidence)}"
+@@
+-                                    f"\n问题：{body.query}\n首次失败原因：{first_error}"
++                                    + (f"\n上一问（仅用于理解指代）：{context_question}" if context_question else "")
++                                    + f"\n问题：{body.query}\n首次失败原因：{first_error}"
+@@
+                 "mode": body.mode,
++                **({"follow_up_to": str(body.follow_up_to), "follow_up_context": context_question}
++                   if context_question else {}),
+*** End Patch
+
+# 2026-12-05T09:47:09.028Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.gateway import (
+@@
+     validate_endpoint,
+ )
++from kb.global_search import install_global_search
+@@
+     install_wiki_tools(app, factory, record)
++    install_global_search(app, factory)
+@@
+                                     "每条句末引用对应的原文编号。"
+                                     "只使用能在下列原文中定位的内容；不要写标题或扩展背景。"
+-                                    (f"\n上一问（仅用于理解指代）：{context_question}" if context_question else "")
++                                    + (f"\n上一问（仅用于理解指代）：{context_question}" if context_question else "")
+*** End Patch
+
+# 2026-12-05T09:48:02.310Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.parsing import fetch_webpage
++from kb.pdf_preview import install_pdf_preview
+@@
+     install_global_search(app, factory)
++    install_pdf_preview(app, factory, storage)
+*** End Patch
+
+# 2026-12-05T10:12:22.101Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.config import Settings
++from kb.costs import install_costs
+@@
+     install_global_search(app, factory)
++    install_costs(app, factory)
+*** End Patch
+
+# 2026-12-05T10:12:59.733Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.costs import install_costs
++from kb.costs import install_costs, operation_totals
+@@
+-    def perform_ask(body: AskRequest, report=None, persist=True):
++    def perform_ask(body: AskRequest, report=None, persist=True, operation_id=None):
+@@
+         execution = gateway.capture(overrides={"chat": body.model_id})
++        operation_id = operation_id or identifier()
++        execution.update(operation_id=operation_id, conversation_id=str(body.conversation_id) if body.conversation_id else None)
+@@
+             if persist:
++                details["model_usage"] = operation_totals(session, operation_id)
+                 session.add(AnswerContext(answer_id=answer.id, details=details))
+@@
+-    install_evaluation(app, factory, search_knowledge, lambda body: perform_ask(body, persist=False))
++    install_evaluation(app, factory, search_knowledge,
++                       lambda body, operation_id: perform_ask(body, persist=False, operation_id=operation_id), gateway)
+*** End Patch
+
+# 2026-12-05T10:18:52.628Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from contextlib import asynccontextmanager, nullcontext
++from datetime import datetime, timezone
+@@
+-    def perform_ask(body: AskRequest, report=None, persist=True, operation_id=None):
++    def perform_ask(body: AskRequest, report=None, persist=True, operation_id=None, model_execution=None):
+@@
+-        execution = gateway.capture(overrides={"chat": body.model_id})
++        started_at = datetime.now(timezone.utc)
++        execution = model_execution.copy() if model_execution is not None else gateway.capture(overrides={"chat": body.model_id})
+@@
+-                details["model_usage"] = operation_totals(session, operation_id)
++                details["model_usage"] = operation_totals(session, operation_id, started_at)
+@@
+-    install_evaluation(app, factory, search_knowledge,
+-                       lambda body, operation_id: perform_ask(body, persist=False, operation_id=operation_id), gateway)
++    def evaluate_answer(body, operation_id, execution):
++        return perform_ask(body, persist=False, operation_id=operation_id, model_execution=execution)
++
++    install_evaluation(app, factory, search_knowledge, evaluate_answer, gateway)
+*** End Patch
+
+# 2026-12-05T10:22:13.171Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-            cleanup_manager.enqueue(session, source_id, vector_ids, managed_paths, source.kind == "url")
++            cleanup_manager.enqueue(session, source_id, vector_ids, managed_paths, source.kind == "url",
++                                    chunk_ids=[chunk.id for chunk in chunks])
+*** End Patch
+
+# 2026-12-05T10:25:36.524Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-from kb.parsing import fetch_webpage
++from kb.parsing import IMAGE_FORMATS, fetch_webpage
+@@
+-            inline = path.suffix.lower() in {".pdf", ".txt", ".md"}
++            inline = path.suffix.lower() in ({".pdf", ".txt", ".md"} | IMAGE_FORMATS)
+*** End Patch
+
+# 2026-12-05T10:28:20.152Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.storage import NASStorage
++from kb.table_preview import install_table_preview
+@@
+     install_pdf_preview(app, factory, storage)
++    install_table_preview(app, factory, storage)
+*** End Patch
+
+# 2026-12-05T11:46:26.025Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+ from kb.nas import NASManager
++from kb.offline_wiki import install_offline_wiki
+@@
+ from kb.retrieval import Retriever, VectorIndex
++from kb.research import install_research
+@@
+     install_wiki_tools(app, factory, record)
++    install_offline_wiki(app, factory)
+@@
+         return result
+ 
++    install_research(app, factory, search_knowledge)
++
+     def perform_ask(body: AskRequest, report=None, persist=True, operation_id=None, model_execution=None):
+*** End Patch
+
+# 2026-12-05T12:16:43.464Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+             return {
+                 **record(row, {"secret"}),
++                "key_configured": bool(row.secret),
+                 "configuration_revision": bump_model_configuration(session),
+             }
+@@
+             row = session.get(Connection, connection_id)
+             if not row:
+                 raise HTTPException(404, "平台连接不存在")
++            if body.name is not None:
++                row.name = body.name.strip()
++                if not row.name:
++                    raise ValueError("连接名称不能为空")
++            protocol = body.protocol or row.protocol
++            base_url = validate_endpoint(body.base_url.strip()) if body.base_url is not None else row.base_url
++            if protocol != row.protocol or base_url != row.base_url:
++                models_for_connection = list(session.scalars(
++                    select(Model).where(Model.connection_id == connection_id)
++                ))
++                if protocol == "anthropic" and any(
++                    capability != "chat"
++                    for model in models_for_connection for capability in model.capabilities
++                ):
++                    raise ValueError("此连接包含向量化或重排序模型，不能切换为 Anthropic 原生协议")
++                embedding_route = session.get(Route, "embedding")
++                if embedding_route and any(model.id == embedding_route.model_id for model in models_for_connection):
++                    if session.get(Setting, "embedding_binding"):
++                        raise HTTPException(409, "此连接用于已有向量索引，请先完成向量索引迁移再修改接口")
++                    if session.scalar(select(Job.id).where(
++                        Job.kind.in_(["ingest", "embedding"]), Job.status == "running"
++                    ).limit(1)):
++                        raise HTTPException(409, "入库或向量任务正在运行，请完成后再修改接口")
++                row.protocol, row.base_url = protocol, base_url
+             if body.api_key is not None:
+@@
+             return {
+                 **record(row, {"secret"}),
++                "key_configured": bool(row.secret),
+                 "configuration_revision": bump_model_configuration(session),
+*** End Patch
+
+# 2026-12-05T12:23:00.610Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+             protocol = body.protocol or row.protocol
+-            base_url = validate_endpoint(body.base_url.strip()) if body.base_url is not None else row.base_url
++            base_url = (
++                validate_endpoint(body.base_url.strip()) if body.base_url is not None else row.base_url
++            )
+             if protocol != row.protocol or base_url != row.base_url:
+-                models_for_connection = list(session.scalars(
+-                    select(Model).where(Model.connection_id == connection_id)
+-                ))
++                linked_models = list(
++                    session.scalars(select(Model).where(Model.connection_id == connection_id))
++                )
+                 if protocol == "anthropic" and any(
+                     capability != "chat"
+-                    for model in models_for_connection for capability in model.capabilities
++                    for model in linked_models
++                    for capability in model.capabilities
+                 ):
+                     raise ValueError("此连接包含向量化或重排序模型，不能切换为 Anthropic 原生协议")
+                 embedding_route = session.get(Route, "embedding")
+-                if embedding_route and any(model.id == embedding_route.model_id for model in models_for_connection):
++                if embedding_route and any(model.id == embedding_route.model_id for model in linked_models):
+                     if session.get(Setting, "embedding_binding"):
+                         raise HTTPException(409, "此连接用于已有向量索引，请先完成向量索引迁移再修改接口")
+-                    if session.scalar(select(Job.id).where(
+-                        Job.kind.in_(["ingest", "embedding"]), Job.status == "running"
+-                    ).limit(1)):
++                    if session.scalar(
++                        select(Job.id)
++                        .where(Job.kind.in_(["ingest", "embedding"]), Job.status == "running")
++                        .limit(1)
++                    ):
+*** End Patch
+
+# 2026-12-05T12:51:39.514Z
+*** Begin Patch
+*** Update File: backend/kb/app.py
+@@
+-        with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as client:
+-            response = client.get(url, headers=headers)
+-            if response.status_code != 200:
+-                raise ProviderError(
+-                    f"平台不支持拉取模型或请求失败：HTTP {response.status_code}；可手动添加"
+-                )
+-            return [item["id"] for item in response.json().get("data", [])]
++        try:
++            with httpx.Client(
++                transport=gateway.transport, timeout=20, follow_redirects=False, trust_env=False
++            ) as client:
++                response = client.get(url, headers=headers)
++        except httpx.HTTPError as error:
++            raise ProviderError("无法连接平台获取模型列表，可手动填写模型 ID。") from error
++        if response.status_code == 401:
++            raise ProviderError("平台拒绝获取模型列表（HTTP 401）。请核对这条连接的 API Key 和接口地址。")
++        if response.status_code != 200:
++            raise ProviderError(f"获取模型列表失败（HTTP {response.status_code}），可手动填写模型 ID。")
++        try:
++            return [item["id"] for item in response.json()["data"]]
++        except (ValueError, KeyError, TypeError) as error:
++            raise ProviderError("平台返回的模型列表格式无法识别，可手动填写模型 ID。") from error
+*** End Patch
+

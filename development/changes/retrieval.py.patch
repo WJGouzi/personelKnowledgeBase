@@ -1,0 +1,488 @@
+# 2026-12-04T04:26:17.028Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+     def vectors(self, space, ids):
+@@
+             return result
++
++    def delete(self, space, ids):
++        if not space or not ids:
++            return
++        with self.lock:
++            name = "kb_" + space[:24]
++            if self.client.collection_exists(name):
++                self.client.delete(
++                    name,
++                    points_selector=vector_models.PointIdsList(points=ids),
++                    wait=True,
++                )
+*** End Patch
+
+# 2026-12-04T15:24:48.611Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+-STOP_WORDS = {"的", "了", "是", "请", "我", "这个", "什么", "如何", "怎么", "一下", "吗"}
++STOP_WORDS = {
++    "的", "了", "是", "请", "我", "这个", "什么", "如何", "怎么", "一下", "吗",
++    "后", "并", "啥", "呢", "请问",
++}
+@@
+         lexical = []
+         if mode != "vector" and query_tokens:
+             corpus = [tokenize(chunk.text) or [""] for chunk in chunks]
+             scores = BM25L(corpus).get_scores(query_tokens)
++            overlaps = [len(set(query_tokens).intersection(tokens)) for tokens in corpus]
++            best_overlap = max(overlaps, default=0)
++            # A page mentioning one common word is not evidence for a
++            # multi-part question. Match the strongest observed term coverage.
++            minimum_overlap = 1 if best_overlap <= 2 else max(2, (best_overlap * 7 + 9) // 10)
+             lexical = [
+                 chunks[index].id
+                 for index in sorted(
+                     range(len(chunks)), key=lambda index: scores[index], reverse=True
+                 )
+-                if set(query_tokens).intersection(corpus[index])
++                if overlaps[index] >= minimum_overlap
+             ][:100]
+@@
+-                semantic = [str(point.id) for point in points]
++                if points:
++                    best_score = points[0].score
++                    semantic = [
++                        str(point.id) for point in points[:30]
++                        if point.score >= max(0.25, best_score * 0.78)
++                    ]
+@@
+         if mode != "vector":
+-            guided = [*card_guidance, *guided]
++            candidates = set(lexical) | set(semantic)
++            guided = [item for item in [*card_guidance, *guided] if item in candidates]
+*** End Patch
+
+# 2026-12-04T15:36:00.324Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+         ranked = [
+             by_id[key] for key in sorted(combined, key=combined.get, reverse=True) if key in by_id
+         ]
+-        selected, counts = [], {}
++        selected = []
++        if ranked and re.search(r"如何|怎么|流程|步骤|过程", query):
++            # A workflow can span several short, consecutive Markdown sections.
++            # Bring the full bounded section into evidence when its heading
++            # matches the question and the document was already retrieved.
++            ranked_sources = {chunk.source_id for chunk in ranked[:limit]}
++            best_section = (0, [])
++            ordered = sorted(chunks, key=lambda item: (item.source_id, item.position))
++            for offset, heading in enumerate(ordered):
++                if (
++                    heading.source_id not in ranked_sources
++                    or not heading.text.lstrip().startswith("## ")
++                    or len(heading.text) > 80
++                ):
++                    continue
++                overlap = len(set(query_tokens) & set(tokenize(heading.text)))
++                if not overlap:
++                    continue
++                children = []
++                for child in ordered[offset + 1:]:
++                    if child.source_id != heading.source_id or child.text.lstrip().startswith("## "):
++                        break
++                    children.append(child)
++                if len(children) >= 2 and overlap > best_section[0]:
++                    best_section = (overlap, children[:limit])
++            selected = best_section[1]
++        counts = {}
++        selected_ids = {chunk.id for chunk in selected}
++        for chunk in selected:
++            counts[chunk.source_id] = counts.get(chunk.source_id, 0) + 1
+         # First pass preserves source diversity, then fill the budget for multi-chapter questions.
+         for chunk in ranked:
++            if len(selected) >= limit:
++                break
++            if chunk.id in selected_ids:
++                continue
+             if counts.get(chunk.source_id, 0) >= 2:
+                 continue
+             counts[chunk.source_id] = counts.get(chunk.source_id, 0) + 1
+             selected.append(chunk)
++            selected_ids.add(chunk.id)
+             if len(selected) >= limit:
+                 break
+-        selected_ids = {chunk.id for chunk in selected}
+         for chunk in ranked:
+@@
+-                "score": combined[chunk.id],
++                "score": combined.get(chunk.id, 0),
+*** End Patch
+
+# 2026-12-04T15:38:14.577Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+-                overlap = len(set(query_tokens) & set(tokenize(heading.text)))
++                overlap = sum(
++                    token in heading.text.lower() or token in tokenize(heading.text)
++                    for token in set(query_tokens) if len(token) >= 2
++                )
+*** End Patch
+
+# 2026-12-04T15:38:23.038Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+-                overlap = sum(
+-                    token in heading.text.lower() or token in tokenize(heading.text)
+-                    for token in set(query_tokens) if len(token) >= 2
+-                )
++                heading_tokens = set(tokenize(heading.text))
++                overlap = sum(
++                    token in heading.text.lower() or token in heading_tokens
++                    for token in set(query_tokens) if len(token) >= 2
++                )
+*** End Patch
+
+# 2026-12-04T16:27:22.731Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+             if category_id is not None:
+                 require_category(session, category_id)
+             chunks = active_chunks(session, historical, category_id)
+-            if source_ids:
+-                chunks = [chunk for chunk in chunks if chunk.source_id in source_ids]
+             sources = {source.id: source for source in session.scalars(select(Source))}
++            scoped_ids = set(source_ids) if source_ids else None
++            named_ids = {
++                source.id for source in sources.values()
++                if re.search(r"\.[A-Za-z0-9]{1,8}$", source.title)
++                and source.title.casefold() in query.casefold()
++            }
++            if named_ids:
++                scoped_ids = named_ids if scoped_ids is None else scoped_ids & named_ids
++            if scoped_ids is not None:
++                chunks = [chunk for chunk in chunks if chunk.source_id in scoped_ids]
+             scopes = {sid: source_scope(session, source) for sid, source in sources.items()}
+@@
+-                and (not source_ids or all(e["source_id"] in source_ids for e in page.evidence))
++                and (scoped_ids is None or all(e["source_id"] in scoped_ids for e in page.evidence))
+@@
+-            cards = [] if historical else active_cards(session, source_ids or None, category_id)
++            cards = [] if historical else active_cards(session, scoped_ids, category_id)
+*** End Patch
+
+# 2026-12-04T16:31:37.778Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+                 if not historical
+                 and (category_id is None or page.category_id == category_id)
+-                and verify_evidence(session, page.evidence, page.category_id)
+                 and (scoped_ids is None or all(e["source_id"] in scoped_ids for e in page.evidence))
++                and verify_evidence(session, page.evidence, page.category_id)
+*** End Patch
+
+# 2026-12-04T16:39:55.102Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+             named_ids = {
+                 source.id for source in sources.values()
+                 if re.search(r"\.[A-Za-z0-9]{1,8}$", source.title)
+-                and source.title.casefold() in query.casefold()
++                and (
++                    source.title.casefold() in query.casefold()
++                    or any(
++                        f"{source.title.rsplit('.', 1)[0].casefold()}{suffix}" in query.casefold()
++                        for suffix in ("文档", "文件")
++                    )
++                )
+             }
+*** End Patch
+
+# 2026-12-05T04:43:21.716Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+-        with self.factory() as session:
++        mode_used = mode
++        with self.factory() as session:
+@@
+-                "historical": not sources[chunk.source_id].active
++                "historical": not sources[chunk.source_id].available
+*** End Patch
+
+# 2026-12-05T04:44:50.640Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+             except (ConfigurationError, ProviderError) as error:
+                 if mode == "vector":
+                     raise
++                mode_used = "keyword"
+                 warnings.append(str(error))
+@@
+-            "mode": mode,
++            "mode": mode_used,
+*** End Patch
+
+# 2026-12-05T05:40:52.162Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+     def search(
+-        self, query, mode="hybrid", limit=8, historical=False, source_ids=None, execution=None, category_id=None
++        self, query, mode="hybrid", limit=8, historical=False, source_ids=None, execution=None, category_id=None,
++        tokenize_text=None,
+     ):
++        tokenize_text = tokenize_text or tokenize
+@@
+-            query_words = set(tokenize(query))
++            query_tokens = tokenize_text(query)
++            query_words = set(query_tokens)
+@@
+-                and query_words.intersection(tokenize(page.title + " " + page.content))
++                and query_words.intersection(tokenize_text(page.title + " " + page.content))
+@@
+-                    (len(query_words.intersection(tokenize(c.title + " " + c.content))), c)
++                    (len(query_words.intersection(tokenize_text(c.title + " " + c.content))), c)
+@@
+-        query_tokens = tokenize(query)
+         lexical = []
+         if mode != "vector" and query_tokens:
+-            corpus = [tokenize(chunk.text) or [""] for chunk in chunks]
++            corpus = [tokenize_text(chunk.text) or [""] for chunk in chunks]
+@@
+-                heading_tokens = set(tokenize(heading.text))
++                heading_tokens = set(tokenize_text(heading.text))
+*** End Patch
+
+# 2026-12-05T05:41:20.562Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+                 )
+                 if (category_id is None or page.category_id == category_id)
+                 and (scoped_ids is None or all(e["source_id"] in scoped_ids for e in page.evidence))
++                and query_words.intersection(tokenize_text(page.title + " " + page.content))
+@@
+             cards = [] if historical else active_cards(session, scoped_ids, category_id)
++            candidates = [(len(query_words.intersection(tokenize_text(c.title + " " + c.content))), c)
++                          for c in cards]
++            candidates = [(score, card) for score, card in candidates if score]
+@@
+-            snapshot = EvidenceSnapshot(session, [item.evidence for item in [*wiki_candidates, *cards]])
++            snapshot = EvidenceSnapshot(session, [item.evidence for item in wiki_candidates]
++                                        + [card.evidence for _, card in candidates])
+@@
+-                if snapshot.verify(page.evidence, page.category_id)
+-                and query_words.intersection(tokenize_text(page.title + " " + page.content))
++                if snapshot.verify(page.evidence, page.category_id)
+@@
+-                (
+-                    (len(query_words.intersection(tokenize_text(c.title + " " + c.content))), c)
+-                    for c in cards
+-                    if snapshot.verify(c.evidence)
+-                ),
++                ((score, card) for score, card in candidates if snapshot.verify(card.evidence)),
+*** End Patch
+
+# 2026-12-05T09:29:10.082Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+ def tokenize(text):
+@@
+     ]
++
++
++def diagnose_empty_search(sources, versions, chunks, category_id, scoped_ids, named_ids, query_tokens, mode):
++    latest = {}
++    for version in versions.values():
++        previous = latest.get(version.source_id)
++        if previous is None or version.number > previous.number:
++            latest[version.source_id] = version
++    ready_ids = {chunk.source_id for chunk in chunks}
++    issues = []
++    for source in sorted(sources.values(), key=lambda item: (item.title.casefold(), item.id)):
++        if ((category_id is not None and source.category_id != category_id)
++                or (scoped_ids is not None and source.id not in scoped_ids)):
++            continue
++        version = latest.get(source.id)
++        if not source.available and source.id not in ready_ids:
++            state = "unavailable"
++        elif version and version.status in {"queued", "processing", "failed"} and (
++            source.id not in ready_ids or scoped_ids is not None
++        ):
++            state = "failed" if version.status == "failed" else "processing"
++        else:
++            continue
++        issues.append({"id": source.id, "title": source.title, "state": state})
++    return {
++        "searchable_sources": len(ready_ids), "named_scope": bool(named_ids), "mode": mode,
++        "has_keywords": bool(query_tokens), "issues": issues[:5], "issue_count": len(issues),
++    }
+@@
+         if not chunks:
+-            return {"evidence": [], "warnings": [], "mode": mode, "wiki": []}
++            return {
++                "evidence": [], "warnings": [], "mode": mode, "wiki": [],
++                "diagnosis": diagnose_empty_search(
++                    sources, versions, chunks, category_id, scoped_ids, named_ids, query_tokens, mode,
++                ),
++            }
+@@
+             "mode": mode_used,
+             "wiki": wiki_results,
++            **({"diagnosis": diagnose_empty_search(
++                sources, versions, chunks, category_id, scoped_ids, named_ids, query_tokens, mode_used,
++            )} if not evidence else {}),
+*** End Patch
+
+# 2026-12-05T10:18:02.856Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+ import logging
+ import re
+ import threading
++from functools import lru_cache
+@@
+-from kb.categories import require_category, source_scope
++from kb.categories import describe_source_scope, require_category
+@@
+-from kb.models import Job, Route, Setting, Source, Version, Wiki
++from kb.models import Category, Job, Route, Setting, Source, Version, Wiki
+@@
+ def tokenize(text):
+@@
+     ]
++
++
++def lexical_index(texts, tokenizer):
++    corpus = [tokenizer(value) or [""] for value in texts]
++    return BM25L(corpus), [frozenset(words) for words in corpus]
+@@
+ class Retriever:
+@@
+     def __init__(self, factory, gateway, index):
+         self.factory, self.gateway, self.index = factory, gateway, index
++        self._lexical_index = lru_cache(maxsize=4)(lexical_index)
+@@
+-            chunks = active_chunks(session, historical, category_id)
+             sources = {source.id: source for source in session.scalars(select(Source))}
+             scoped_ids = set(source_ids) if source_ids else None
++            folded_query = query.casefold()
+             named_ids = {
+@@
+-                    source.title.casefold() in query.casefold()
++                    source.title.casefold() in folded_query
+@@
+-                        f"{source.title.rsplit('.', 1)[0].casefold()}{suffix}" in query.casefold()
++                        f"{source.title.rsplit('.', 1)[0].casefold()}{suffix}" in folded_query
+@@
+-            if scoped_ids is not None:
+-                chunks = [chunk for chunk in chunks if chunk.source_id in scoped_ids]
+-            scopes = {sid: source_scope(session, source) for sid, source in sources.items()}
+-            versions = {version.id: version for version in session.scalars(select(Version))}
++            chunks = active_chunks(session, historical, category_id, scoped_ids)
++            categories = {category.id: category for category in session.scalars(select(Category))}
++            scopes = {sid: describe_source_scope(source, categories.get(source.category_id)) for sid, source in sources.items()}
++            version_query = select(Version)
++            if scoped_ids is not None:
++                version_query = version_query.where(Version.source_id.in_(scoped_ids))
++            if category_id is not None:
++                version_query = version_query.join(Source).where(Source.category_id == category_id)
++            versions = {version.id: version for version in session.scalars(version_query)}
+@@
+-            corpus = [tokenize_text(chunk.text) or [""] for chunk in chunks]
+-            scores = BM25L(corpus).get_scores(query_tokens)
+-            overlaps = [len(set(query_tokens).intersection(tokens)) for tokens in corpus]
++            texts = tuple(chunk.text for chunk in chunks)
++            indexer = self._lexical_index if len(texts) <= 8000 else lexical_index
++            index, vocabulary = indexer(texts, tokenize_text)
++            scores = index.get_scores(query_tokens)
++            overlaps = [len(query_words.intersection(tokens)) for tokens in vocabulary]
+*** End Patch
+
+# 2026-12-05T10:21:04.842Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+ def lexical_index(texts, tokenizer):
+@@
+     return BM25L(corpus), [frozenset(words) for words in corpus]
++
++
++def vector_fingerprint(binding):
++    return binding.get("fingerprint", binding["space"])
+@@
+ class VectorIndex:
+@@
+     def close(self):
+         with self.lock:
+             self.client.close()
++
++    def spaces(self):
++        with self.lock:
++            return {entry.name[3:] for entry in self.client.get_collections().collections if entry.name.startswith("kb_")}
+@@
+-                if self.gateway.fingerprint(config) != binding_value["space"]:
++                if self.gateway.fingerprint(config) != vector_fingerprint(binding_value):
+@@
+-                if space != binding_value["space"]:
++                if space != vector_fingerprint(binding_value):
+@@
+-                    space, vectors[0], {chunk.version_id for chunk in chunks}
++                    binding_value["space"], vectors[0], {chunk.version_id for chunk in chunks}
+*** End Patch
+
+# 2026-12-05T10:26:34.825Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+-        execution = execution if execution is not None else self.gateway.capture()
+         if not query.strip():
+             raise ValueError("问题不能为空")
+@@
+         if not 1 <= limit <= 30:
+             raise ValueError("结果数量应在 1 到 30 之间")
++        if mode != "keyword" and execution is None:
++            execution = self.gateway.capture()
+*** End Patch
+
+# 2026-12-05T10:34:19.676Z
+*** Begin Patch
+*** Update File: backend/kb/retrieval.py
+@@
+ import threading
+ from functools import lru_cache
++from weakref import WeakValueDictionary
+@@
+     def __init__(self, factory, gateway, index):
+         self.factory, self.gateway, self.index = factory, gateway, index
+         self._lexical_index = lru_cache(maxsize=4)(lexical_index)
++        self._lexical_guard = threading.Lock()
++        self._lexical_locks = WeakValueDictionary()
++
++    def lexical_data(self, texts, tokenizer):
++        if len(texts) > 8000:
++            return lexical_index(texts, tokenizer)
++        key = (hash(texts), tokenizer)
++        with self._lexical_guard:
++            lock = self._lexical_locks.get(key)
++            if lock is None:
++                lock = threading.Lock()
++                self._lexical_locks[key] = lock
++        # Concurrent misses for the same corpus must wait for the first build.
++        with lock:
++            return self._lexical_index(texts, tokenizer)
+@@
+-            indexer = self._lexical_index if len(texts) <= 8000 else lexical_index
+-            index, vocabulary = indexer(texts, tokenize_text)
++            index, vocabulary = self.lexical_data(texts, tokenize_text)
+*** End Patch
+

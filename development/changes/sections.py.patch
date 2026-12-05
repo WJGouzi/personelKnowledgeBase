@@ -1,0 +1,26 @@
+# 2026-12-04T16:47:51.244Z
+*** Begin Patch
+*** Update File: backend/kb/sections.py
+@@
+ def active_cards(session, source_ids=None, category_id=None):
+@@
+     return list(session.scalars(statement))
+ 
+ 
++def evidenced_topic_terms(card):
++    topic = " ".join([card.title, *card.topics])
++    excerpt = " ".join(item["text"] for item in card.evidence[:3])
++    return set(tokenize(topic)) & set(tokenize(excerpt))
++
++
+ def lexical_similarity(left, right):
+*** End Patch
+
+# 2026-12-05T04:43:21.716Z
+*** Begin Patch
+*** Update File: backend/kb/sections.py
+@@
+-            Source.active.is_(True),
++            Source.available,
+*** End Patch
+

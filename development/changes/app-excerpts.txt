@@ -1,0 +1,696 @@
+backend/kb/app.py | lines 1–73 | 2026-12-05T12:16:07.246Z | call_cc7fec78e3aa47ec9fb8189a9c4d5f5d
+   1  import hashlib
+   2  import io
+   3  import json
+   4  import re
+   5  import secrets
+   6  import shutil
+   7  import subprocess
+   8  from contextlib import asynccontextmanager, nullcontext
+   9  from datetime import datetime, timezone
+  10  from pathlib import Path
+  11  from queue import Queue
+  12  from threading import Thread
+  13  from uuid import UUID
+  14  
+  15  import httpx
+  16  from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+  17  from fastapi.encoders import jsonable_encoder
+  18  from fastapi.middleware.cors import CORSMiddleware
+  19  from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+  20  from sqlalchemy import delete, func, select
+  21  from starlette.middleware.trustedhost import TrustedHostMiddleware
+  22  
+  23  from kb.answer_history import answer_history_status, compare_citation, history_evidence
+  24  from kb.categories import install_categories, require_category, source_scope
+  25  from kb.cleanup import SourceCleanup
+  26  from kb.config import Settings
+  27  from kb.costs import install_costs, operation_totals
+  28  from kb.credentials import local_credential_answer, username_evidence, username_lookup_query
+  29  from kb.database import (
+  30      EvidenceSnapshot,
+  31      bump_model_configuration,
+  32      bump_revision,
+  33      invalidate_wiki,
+  34      make_database,
+  35      model_configuration_state,
+  36      revision,
+  37      transaction,
+  38      verify_evidence,
+  39  )
+  40  from kb.evaluation import install_evaluation
+  41  from kb.experience import install_experience
+  42  from kb.external_sync import SYNC_JOB, ExternalSynchronizer, install_external_sync, stop_scheduled
+  43  from kb.gateway import (
+  44      PARAMETERS,
+  45      ConfigurationError,
+  46      Gateway,
+  47      ProviderError,
+  48      normalize_api_key,
+  49      validate_endpoint,
+  50  )
+  51  from kb.global_search import install_global_search
+  52  from kb.models import (
+  53      Answer,
+  54      AnswerContext,
+  55      Chunk,
+  56      Connection,
+  57      ExternalSource,
+  58      Feedback,
+  59      Job,
+  60      Model,
+  61      ModelCall,
+  62      ModelCallContext,
+  63      ModelExecution,
+  64      Review,
+  65      Route,
+  66      SectionCard,
+  67      Setting,
+  68      Source,
+  69      Version,
+  70      Wiki,
+  71      identifier,
+  72  )
+  73  from kb.nas import NASManager
+
+backend/kb/app.py | lines 152–202 | 2026-12-05T12:50:03.696Z | call_b045b9da13b44da09ff27229ff066b2b
+ 152          if mount_process and mount_process.poll() is None:
+ 153              mount_process.terminate()
+ 154              try:
+ 155                  mount_process.wait(timeout=3)
+ 156              except subprocess.TimeoutExpired:
+ 157                  mount_process.kill()
+ 158                  mount_process.wait()
+ 159          index.close()
+ 160          if engine:
+ 161              engine.dispose()
+ 162  
+ 163      app = FastAPI(title="个人知识库", lifespan=lifespan)
+ 164      install_categories(app, factory, wiki_files)
+ 165      install_wiki_tools(app, factory, record)
+ 166      install_offline_wiki(app, factory)
+ 167      install_global_search(app, factory)
+ 168      install_costs(app, factory)
+ 169      install_pdf_preview(app, factory, storage)
+ 170      install_table_preview(app, factory, storage)
+ 171      app.state.factory, app.state.workflow, app.state.storage = factory, workflow, storage
+ 172      app.state.gateway, app.state.retriever = gateway, retriever
+ 173      app.state.cleanup_manager = cleanup_manager
+ 174      app.add_middleware(
+ 175          TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"]
+ 176      )
+ 177      app.add_middleware(
+ 178          CORSMiddleware,
+ 179          allow_origins=[settings.frontend_origin],
+ 180          allow_methods=["*"],
+ 181          allow_headers=["Content-Type", "X-KB-Token"],
+ 182      )
+ 183  
+ 184      @app.middleware("http")
+ 185      async def local_auth(request: Request, call_next):
+ 186          if request.url.path.startswith("/api"):
+ 187              supplied = request.headers.get("X-KB-Token", "")
+ 188              if not settings.access_token or not secrets.compare_digest(
+ 189                  supplied, settings.access_token
+ 190              ):
+ 191                  return JSONResponse({"detail": "需要本地访问凭据"}, status_code=401)
+ 192          return await call_next(request)
+ 193  
+ 194      @app.exception_handler(ValueError)
+ 195      async def value_error(request, error):
+ 196          return JSONResponse({"detail": str(error)}, status_code=400)
+ 197  
+ 198      @app.exception_handler(RuntimeError)
+ 199      async def runtime_error(request, error):
+ 200          return JSONResponse({"detail": str(error)}, status_code=503)
+ 201  
+ 202      @app.get("/health")
+
+backend/kb/app.py | lines 315–462 | 2026-12-05T12:15:51.159Z | call_476c7f7914c940e2a11874191270b8e9
+ 315      @app.post("/api/nas/wiki-sync")
+ 316      def nas_wiki_sync():
+ 317          wiki_files.safe_sync()
+ 318          return nas_status()
+ 319  
+ 320      @app.patch("/api/nas/automatic")
+ 321      def nas_automatic(enabled: bool = Body(..., embed=True)):
+ 322          nas_manager.configure(enabled)
+ 323          return nas_status()
+ 324  
+ 325      @app.post("/api/nas/scan")
+ 326      def nas_scan():
+ 327          try:
+ 328              state = nas_manager.scan()
+ 329              wiki_files.safe_sync()
+ 330              return {"entries": list(state["entries"].values()), "last_scan": state["last_scan"]}
+ 331          except (RuntimeError, OSError) as exc:
+ 332              raise _nas_error(exc) from exc
+ 333  
+ 334      @app.get("/api/nas/scan")
+ 335      def nas_scan_list():
+ 336          state = nas_manager.state()
+ 337          return {"entries": list(state["entries"].values()), "last_scan": state.get("last_scan")}
+ 338  
+ 339      @app.post("/api/nas/confirm")
+ 340      def nas_confirm(selected: ScanConfirmation):
+ 341          try:
+ 342              return nas_manager.confirm(
+ 343                  [item.model_dump() for item in selected.entries],
+ 344                  ignore=selected.ignore,
+ 345                  category_id=selected.category_id,
+ 346              )
+ 347          except (RuntimeError, OSError, ValueError) as exc:
+ 348              raise _nas_error(exc) from exc
+ 349  
+ 350      def save_source(stream, filename, origin, source_id=None, kind="file", category_id=None, active_session=None):
+ 351          with storage.lock, (nullcontext(active_session) if active_session is not None else transaction(factory)) as session:
+ 352              if source_id:
+ 353                  source = session.scalar(
+ 354                      select(Source).where(Source.id == source_id).with_for_update()
+ 355                  )
+ 356                  if not source:
+ 357                      raise HTTPException(404, "来源不存在")
+ 358                  if category_id is not None and category_id != source.category_id:
+ 359                      raise ValueError("新版本不能变更分类，请使用分类迁移")
+ 360                  require_category(session, source.category_id, upload=True)
+ 361              else:
+ 362                  require_category(session, category_id, upload=True)
+ 363                  source = Source(id=identifier(), title=filename, origin=origin, kind=kind, category_id=category_id)
+ 364                  session.add(source)
+ 365                  session.flush()
+ 366              number = (
+ 367                  session.scalar(
+ 368                      select(func.max(Version.number)).where(Version.source_id == source.id)
+ 369                  )
+ 370                  or 0
+ 371              )
+ 372              version_id = identifier()
+ 373              path, checksum, size = storage.save(
+ 374                  stream, filename, source.id, version_id, settings.max_upload_bytes
+ 375              )
+ 376              if origin == "upload" or kind == "url":
+ 377                  category = "webpages" if kind == "url" else "files"
+ 378                  raw_relative = f"raw/{category}/{source.category_id}/{source.id}/{version_id}/{filename}"
+ 379                  raw_path = storage.resolve(raw_relative)
+ 380                  raw_path.parent.mkdir(parents=True, exist_ok=True)
+ 381                  with path.open("rb") as saved, raw_path.open("xb") as output:
+ 382                      shutil.copyfileobj(saved, output)
+ 383                  with raw_path.open("rb") as saved:
+ 384                      if hashlib.file_digest(saved, "sha256").hexdigest() != checksum:
+ 385                          raise OSError("raw 原件读回校验失败")
+ 386                  managed = session.get(Setting, "nas_managed_paths")
+ 387                  value = {
+ 388                      **(managed.value if managed else {}),
+ 389                      raw_relative: {"sha256": checksum, "source_id": source.id},
+ 390                  }
+ 391                  if kind == "url":
+ 392                      metadata = raw_path.with_name("origin.json")
+ 393                      with metadata.open("x", encoding="utf-8") as output:
+ 394                          json.dump({"url": origin, "sha256": checksum}, output, ensure_ascii=False)
+ 395                      value[str(metadata.relative_to(storage.root.resolve()))] = "metadata"
+ 396                  if managed:
+ 397                      managed.value = value
+ 398                  else:
+ 399                      session.add(Setting(name="nas_managed_paths", value=value))
+ 400              version = Version(
+ 401                  id=version_id,
+ 402                  source_id=source.id,
+ 403                  number=number + 1,
+ 404                  checksum=checksum,
+ 405                  path=str(path),
+ 406              )
+ 407              job = Job(kind="ingest", target_id=version_id)
+ 408              session.add_all([version, job])
+ 409              session.flush()
+ 410              return {
+ 411                  "source_id": source.id,
+ 412                  "version_id": version.id,
+ 413                  "job_id": job.id,
+ 414                  "bytes": size,
+ 415                  "sha256": checksum,
+ 416                  "category_id": source.category_id,
+ 417              }
+ 418  
+ 419      nas_manager = NASManager(factory, storage, save_source, settings.max_upload_bytes)
+ 420      workflow.external_sync = ExternalSynchronizer(factory, storage, settings, save_source)
+ 421      install_external_sync(app, factory, record, settings)
+ 422      app.state.nas_manager, app.state.wiki_files = nas_manager, wiki_files
+ 423      workflow.nas_manager = nas_manager
+ 424  
+ 425      @app.post("/api/sources/upload", status_code=201)
+ 426      def upload(file: UploadFile = File(...), source_id: str | None = Form(None), category_id: str | None = Form(None)):
+ 427          try:
+ 428              result = save_source(file.file, file.filename or "", "upload", source_id, category_id=category_id)
+ 429              wiki_files.safe_sync()
+ 430              return result
+ 431          finally:
+ 432              file.file.close()
+ 433  
+ 434      @app.post("/api/sources/register", status_code=201)
+ 435      def register(body: NASRegistration):
+ 436          path = storage.resolve(body.path)
+ 437          if not path.is_relative_to(storage.root.resolve() / "raw"):
+ 438              raise ValueError("仅允许导入 raw 中的原始资料，生成目录不能作为输入")
+ 439          if not path.is_file():
+ 440              raise ValueError("请选择 NAS 内的文件")
+ 441          with path.open("rb") as stream:
+ 442              result = save_source(stream, path.name, str(path), body.source_id, category_id=body.category_id)
+ 443          wiki_files.safe_sync()
+ 444          return result
+ 445  
+ 446      @app.post("/api/sources/url", status_code=201)
+ 447      def register_url(body: URLRegistration):
+ 448          with factory() as session:
+ 449              require_category(session, body.category_id, upload=True)
+ 450          content, name, resolved_url = fetch_webpage(body.url)
+ 451          result = save_source(io.BytesIO(content), name, resolved_url, body.source_id, "url", body.category_id)
+ 452          if not body.source_id:
+ 453              with transaction(factory) as session:
+ 454                  session.get(Source, result["source_id"]).title = body.url[:255]
+ 455          wiki_files.safe_sync()
+ 456          return result
+ 457  
+ 458      install_source_catalog(app, factory, record)
+ 459  
+ 460      @app.get("/api/sources")
+ 461      def sources(category_id: str | None = None):
+ 462          with factory() as session:
+
+backend/kb/app.py | lines 722–918 | 2026-12-05T03:38:20.916Z | call_3149f978cbc74eeb982b2851b8a64abc
+ 722          results = retriever.search(**parameters, execution=execution)
+ 723          if username_lookup_query(body.query):
+ 724              results["evidence"] = username_evidence(body.query, results["evidence"])
+ 725              results["wiki"] = []
+ 726              results["sections"] = []
+ 727          evidence = results["evidence"]
+ 728          progress("evidence", "原文检索完成", f"找到 {len(evidence)} 个片段，来自 {len({item['source_id'] for item in evidence})} 份资料")
+ 729          model_id = None
+ 730          support_checks = []
+ 731          answer_state = "verified"
+ 732          if not evidence:
+ 733              content = "没有找到足够的有效证据，请调整问题或补充资料。"
+ 734              answer_state = "no_evidence"
+ 735          elif local_only:
+ 736              progress("local", "正在核对账号与主机", "仅依据原文明确对应的记录作答，不调用模型平台")
+ 737              content = local_credential_answer(body.query, evidence)
+ 738              answer_state = "local_sensitive"
+ 739          else:
+ 740              try:
+ 741                  gateway.snapshot("chat", body.model_id, execution)
+ 742              except ConfigurationError as error:
+ 743                  content = "尚未配置可用问答模型；以下为真实检索证据，未生成模型答案。"
+ 744                  answer_state = "unconfigured"
+ 745                  results["warnings"].append(str(error))
+ 746              else:
+ 747                  numbering = {item["chunk_id"]: number for number, item in enumerate(evidence, 1)}
+ 748                  wiki_context = []
+ 749                  for page in results.get("wiki", []):
+ 750                      if all(item["chunk_id"] in numbering for item in page["evidence"]):
+ 751                          mapped = {
+ 752                              number: numbering[item["chunk_id"]]
+ 753                              for number, item in enumerate(page["evidence"], 1)
+ 754                          }
+ 755                          text = re.sub(
+ 756                              r"\[(\d+)\]",
+ 757                              lambda match: f"[{mapped.get(int(match.group(1)), 0)}]",
+ 758                              page["content"],
+ 759                          )
+ 760                          label = (
+ 761                              "人工已审核"
+ 762                              if page["status"] == "published"
+ 763                              else "自动整理，未经人工确认"
+ 764                          )
+ 765                          wiki_context.append(f"{label}主题：{page['title']}\n{text}")
+ 766                  for card in results.get("sections", []):
+ 767                      mapped = {
+ 768                          number: numbering[item["chunk_id"]]
+ 769                          for number, item in enumerate(card["evidence"], 1)
+ 770                      }
+ 771                      text = re.sub(
+ 772                          r"\[(\d+)\]",
+ 773                          lambda match: f"[{mapped[int(match.group(1))]}]",
+ 774                          card["content"],
+ 775                      )
+ 776                      wiki_context.append(f"章节知识（自动整理，须核对原文）：{card['title']}\n{text}")
+ 777                  try:
+ 778                      progress("generate", "正在生成带引用的回答", "模型会基于检索到的原文作答")
+ 779                      content, model_id = gateway.complete(
+ 780                          "chat",
+ 781                          [
+ 782                              {"role": "system", "content": SYSTEM_RULES},
+ 783                              {
+ 784                                  "role": "user",
+ 785                                  "content": (
+ 786                                      "请直接回答问题，最多七条简短事实；流程问题按原文顺序覆盖主要阶段。"
+ 787                                      "每条句末引用对应的原文编号。"
+ 788                                      "只使用能在下列原文中定位的内容；不要写标题或扩展背景。"
+ 789                                      f"\n问题：{body.query}\n\n证据：\n{evidence_text(evidence)}"
+ 790                                      + "\n\nWiki 辅助整理（仍需以上原文核验）：\n"
+ 791                                      + "\n\n".join(wiki_context)
+ 792                                  ),
+ 793                              },
+ 794                          ],
+ 795                          body.model_id,
+ 796                          execution=execution,
+ 797                      )
+ 798                      try:
+ 799                          progress("verify", "正在逐条核验回答", "检查引用、主体、条件与原文短引文")
+ 800                          validate_answer_citations(content, evidence)
+ 801                          support_checks = verify_answer_support(
+ 802                              content, evidence, gateway, execution, body.model_id
+ 803                          )
+ 804                      except ValueError as first_error:
+ 805                          progress("rewrite", "首次核验未通过，正在重写", "未通过核验的草稿不会显示")
+ 806                          content, model_id = gateway.complete(
+ 807                              "chat",
+ 808                              [
+ 809                                  {"role": "system", "content": SYSTEM_RULES},
+ 810                                  {"role": "user", "content": (
+ 811                                      "上一稿未通过证据核验，请重写为简短的逐条回答。"
+ 812                                      "每条事实独立成行并在句末标注原文编号；不要写无引用的标题、引导语或总结。"
+ 813                                      "不能依据原文直接证明的内容只写‘证据不足’，不要推测。"
+ 814                                      "尽量沿用原文的主体、动作、条件和数字。"
+ 815                                      f"\n问题：{body.query}\n首次失败原因：{first_error}"
+ 816                                      f"\n上一稿：{content}\n原文证据：\n{evidence_text(evidence)}"
+ 817                                  )},
+ 818                              ],
+ 819                              body.model_id,
+ 820                              execution=execution,
+ 821                          )
+ 822                          validate_answer_citations(content, evidence)
+ 823                          support_checks = verify_answer_support(
+ 824                              content, evidence, gateway, execution, body.model_id
+ 825                          )
+ 826                  except ValueError as error:
+ 827                      content = "这次模型回答未通过证据核验，已隐藏。下方保留检索到的原文，请核对或换一种问法。"
+ 828                      model_id = None
+ 829                      answer_state = "verification_failed"
+ 830                      results["warnings"].append(str(error))
+ 831                  except (ProviderError, ConfigurationError) as error:
+ 832                      content = "模型回答未成功生成；以下原文证据仍可查看，请核对或重新提问。"
+ 833                      model_id = None
+ 834                      answer_state = "model_error"
+ 835                      results["warnings"].append(str(error))
+ 836          progress("save", "正在确认来源版本", "保存前再次检查证据仍然有效")
+ 837          with transaction(factory) as session:
+ 838              if evidence and not verify_evidence(session, evidence, body.category_id):
+ 839                  raise HTTPException(409, "回答期间资料已更新或下线，请重新提问")
+ 840              answer = Answer(
+ 841                  question=body.query,
+ 842                  content=content,
+ 843                  evidence=evidence,
+ 844                  model_id=model_id,
+ 845                  corpus_revision=revision(session),
+ 846              )
+ 847              session.add(answer)
+ 848              session.flush()
+ 849              actual = next(
+ 850                  (
+ 851                      config
+ 852                      for config in execution["configs"].get("chat", [])
+ 853                      if config["id"] == model_id
+ 854                  ),
+ 855                  {},
+ 856              )
+ 857              details = {
+ 858                  "conversation_id": str(body.conversation_id) if body.conversation_id else None,
+ 859                  "category_id": body.category_id,
+ 860                  "category_name": require_category(session, body.category_id).name if body.category_id else "全部分类",
+ 861                  "configuration_revision": execution["revision"],
+ 862                  "model_name": actual.get("name"),
+ 863                  "connection_id": actual.get("connection_id"),
+ 864                  "answer_state": answer_state,
+ 865                  "support_checks": support_checks,
+ 866                  "sections": [
+ 867                      {key: card[key] for key in ("id", "title", "source_id", "version_id")}
+ 868                      for card in results.get("sections", [])
+ 869                  ],
+ 870              }
+ 871              session.add(AnswerContext(answer_id=answer.id, details=details))
+ 872              return {
+ 873                  **record(answer),
+ 874                  **details,
+ 875                  "warnings": results["warnings"],
+ 876                  "wiki": [
+ 877                      {"id": page["id"], "title": page["title"]} for page in results.get("wiki", [])
+ 878                  ],
+ 879              }
+ 880  
+ 881      @app.post("/api/ask")
+ 882      def ask(body: AskRequest):
+ 883          return perform_ask(body)
+ 884  
+ 885      @app.post("/api/ask/stream")
+ 886      def ask_stream(body: AskRequest):
+ 887          events = Queue()
+ 888  
+ 889          def run():
+ 890              try:
+ 891                  result = perform_ask(body, lambda event: events.put({"type": "progress", **event}))
+ 892                  events.put({"type": "result", "data": result})
+ 893              except Exception as error:
+ 894                  message = error.detail if isinstance(error, HTTPException) else str(error)
+ 895                  events.put({"type": "error", "message": str(message)[:500]})
+ 896              finally:
+ 897                  events.put(None)
+ 898  
+ 899          def stream():
+ 900              Thread(target=run, daemon=True).start()
+ 901              while (event := events.get()) is not None:
+ 902                  yield json.dumps(jsonable_encoder(event), ensure_ascii=False) + "\n"
+ 903  
+ 904          return StreamingResponse(stream(), media_type="application/x-ndjson",
+ 905                                   headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+ 906  
+ 907      @app.get("/api/conversations/{conversation_id}/answers")
+ 908      def conversation_answers(conversation_id: str):
+ 909          try:
+ 910              conversation_id = str(UUID(conversation_id))
+ 911          except ValueError as error:
+ 912              raise HTTPException(400, "无效的对话编号") from error
+ 913          with factory() as session:
+ 914              rows = list(session.execute(
+ 915                  select(Answer, AnswerContext)
+ 916                  .join(AnswerContext)
+ 917                  .where(AnswerContext.details["conversation_id"].as_string() == conversation_id)
+ 918                  .order_by(Answer.created_at, Answer.id)
+
+backend/kb/app.py | lines 1135–1228 | 2026-12-05T12:15:13.017Z | call_56fd6b43c7ab46238c4d3b5d5f6c03fb
+1135              if snapshot:
+1136                  session.delete(snapshot)
+1137              row.status, row.error, row.stage = "queued", "", "等待重新处理"
+1138              return record(row)
+1139  
+1140      @app.post("/api/jobs/{job_id}/cancel")
+1141      def cancel(job_id: str):
+1142          with transaction(factory) as session:
+1143              row = session.get(Job, job_id)
+1144              if not row:
+1145                  raise HTTPException(404, "任务不存在")
+1146              if row.status not in {"queued", "failed"}:
+1147                  raise HTTPException(409, "仅支持取消尚未运行的任务")
+1148              row.status, row.stage = "cancelled", "已取消，原始文件保留"
+1149              return record(row)
+1150  
+1151      @app.get("/api/connections")
+1152      def connections():
+1153          with factory() as session:
+1154              return [
+1155                  {**record(row, {"secret"}), "key_configured": bool(row.secret)}
+1156                  for row in session.scalars(select(Connection))
+1157              ]
+1158  
+1159      @app.post("/api/connections", status_code=201)
+1160      def connection_create(body: ConnectionCreate):
+1161          with transaction(factory) as session:
+1162              model_configuration_state(session)
+1163              row = Connection(
+1164                  **body.model_dump(exclude={"api_key", "base_url"}),
+1165                  base_url=validate_endpoint(body.base_url),
+1166                  secret=gateway.cipher.encrypt(normalize_api_key(body.api_key).encode()).decode(),
+1167              )
+1168              session.add(row)
+1169              session.flush()
+1170              return {
+1171                  **record(row, {"secret"}),
+1172                  "configuration_revision": bump_model_configuration(session),
+1173              }
+1174  
+1175      @app.patch("/api/connections/{connection_id}")
+1176      def connection_update(connection_id: str, body: ConnectionUpdate):
+1177          with transaction(factory) as session:
+1178              model_configuration_state(session)
+1179              row = session.get(Connection, connection_id)
+1180              if not row:
+1181                  raise HTTPException(404, "平台连接不存在")
+1182              if body.api_key is not None:
+1183                  if not body.api_key:
+1184                      raise ValueError("密钥不能为空")
+1185                  row.secret = gateway.cipher.encrypt(normalize_api_key(body.api_key).encode()).decode()
+1186              if body.enabled is not None:
+1187                  row.enabled = body.enabled
+1188              if body.allow_fallback is not None:
+1189                  row.allow_fallback = body.allow_fallback
+1190              return {
+1191                  **record(row, {"secret"}),
+1192                  "configuration_revision": bump_model_configuration(session),
+1193              }
+1194  
+1195      @app.get("/api/connections/{connection_id}/remote-models")
+1196      def remote_models(connection_id: str):
+1197          with factory() as session:
+1198              row = session.get(Connection, connection_id)
+1199              if not row:
+1200                  raise HTTPException(404, "平台连接不存在")
+1201              key = normalize_api_key(gateway.cipher.decrypt(row.secret.encode()).decode())
+1202              headers = {"Authorization": f"Bearer {key}"}
+1203              if row.protocol == "anthropic":
+1204                  headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+1205              url = row.base_url + "/models"
+1206          with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as client:
+1207              response = client.get(url, headers=headers)
+1208              if response.status_code != 200:
+1209                  raise ProviderError(
+1210                      f"平台不支持拉取模型或请求失败：HTTP {response.status_code}；可手动添加"
+1211                  )
+1212              return [item["id"] for item in response.json().get("data", [])]
+1213  
+1214      @app.get("/api/models")
+1215      def models():
+1216          with factory() as session:
+1217              return [record(row) for row in session.scalars(select(Model))]
+1218  
+1219      @app.post("/api/models", status_code=201)
+1220      def model_create(body: ModelCreate):
+1221          if any(key not in PARAMETERS for key in body.parameters):
+1222              raise ValueError("包含不支持的模型参数")
+1223          with transaction(factory) as session:
+1224              model_configuration_state(session)
+1225              connection = session.get(Connection, body.connection_id)
+1226              if not connection:
+1227                  raise HTTPException(404, "平台连接不存在")
+1228              if connection.protocol == "anthropic" and any(
+
+backend/kb/app.py | lines 1224–1273 | 2026-12-05T12:50:03.696Z | call_b045b9da13b44da09ff27229ff066b2b
+1224              }
+1225  
+1226      @app.get("/api/connections/{connection_id}/remote-models")
+1227      def remote_models(connection_id: str):
+1228          with factory() as session:
+1229              row = session.get(Connection, connection_id)
+1230              if not row:
+1231                  raise HTTPException(404, "平台连接不存在")
+1232              key = normalize_api_key(gateway.cipher.decrypt(row.secret.encode()).decode())
+1233              headers = {"Authorization": f"Bearer {key}"}
+1234              if row.protocol == "anthropic":
+1235                  headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+1236              url = row.base_url + "/models"
+1237          with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as client:
+1238              response = client.get(url, headers=headers)
+1239              if response.status_code != 200:
+1240                  raise ProviderError(
+1241                      f"平台不支持拉取模型或请求失败：HTTP {response.status_code}；可手动添加"
+1242                  )
+1243              return [item["id"] for item in response.json().get("data", [])]
+1244  
+1245      @app.get("/api/models")
+1246      def models():
+1247          with factory() as session:
+1248              return [record(row) for row in session.scalars(select(Model))]
+1249  
+1250      @app.post("/api/models", status_code=201)
+1251      def model_create(body: ModelCreate):
+1252          if any(key not in PARAMETERS for key in body.parameters):
+1253              raise ValueError("包含不支持的模型参数")
+1254          with transaction(factory) as session:
+1255              model_configuration_state(session)
+1256              connection = session.get(Connection, body.connection_id)
+1257              if not connection:
+1258                  raise HTTPException(404, "平台连接不存在")
+1259              if connection.protocol == "anthropic" and any(
+1260                  capability != "chat" for capability in body.capabilities
+1261              ):
+1262                  raise ValueError("Anthropic 原生适配器目前仅支持文本生成")
+1263              row = Model(**body.model_dump())
+1264              session.add(row)
+1265              session.flush()
+1266              return {**record(row), "configuration_revision": bump_model_configuration(session)}
+1267  
+1268      @app.post("/api/models/{model_id}/test")
+1269      def model_test(model_id: str):
+1270          with factory() as session:
+1271              model = session.get(Model, model_id)
+1272              if not model:
+1273                  raise HTTPException(404, "模型不存在")
+
+backend/kb/app.py | lines 1282–1350 | 2026-12-05T12:15:51.159Z | call_476c7f7914c940e2a11874191270b8e9
+1282              "chat": "chat",
+1283              "wiki": "chat",
+1284              "compare": "chat",
+1285              "embedding": "embedding",
+1286              "rerank": "rerank",
+1287          }
+1288          if purpose not in required:
+1289              raise ValueError("未知任务用途")
+1290          with transaction(factory) as session:
+1291              state = model_configuration_state(session)
+1292              if (
+1293                  body.expected_revision is not None
+1294                  and body.expected_revision != state.value["number"]
+1295              ):
+1296                  raise HTTPException(409, "模型配置已变化，请刷新后重新保存")
+1297              model = session.get(Model, body.model_id)
+1298              if not model or required[purpose] not in model.capabilities:
+1299                  raise ValueError("模型不具备任务所需能力")
+1300              primary_connection = session.get(Connection, model.connection_id)
+1301              if (
+1302                  not primary_connection
+1303                  or not primary_connection.enabled
+1304                  or not primary_connection.secret
+1305              ):
+1306                  raise ValueError("目标模型的平台连接已禁用或缺少密钥")
+1307              if (
+1308                  len(set(body.fallback_ids)) != len(body.fallback_ids)
+1309                  or body.model_id in body.fallback_ids
+1310              ):
+1311                  raise ValueError("备用模型不能重复或包含主模型")
+1312              if purpose == "embedding":
+1313                  if body.fallback_ids:
+1314                      raise ValueError("Embedding 不允许跨模型自动备用")
+1315                  current = session.get(Route, purpose)
+1316                  if (
+1317                      current
+1318                      and current.model_id != body.model_id
+1319                      and session.get(Setting, "embedding_binding")
+1320                  ):
+1321                      raise HTTPException(409, "已有向量索引；需离线重建验证后才能切换 Embedding")
+1322                  if session.scalar(
+1323                      select(Job)
+1324                      .where(
+1325                          Job.kind.in_(["ingest", "embedding"]), Job.status.in_(["queued", "running"])
+1326                      )
+1327                      .limit(1)
+1328                  ):
+1329                      raise HTTPException(409, "有入库任务未完成，请处理完再配置 Embedding")
+1330              for backup_id in body.fallback_ids:
+1331                  backup = session.get(Model, backup_id)
+1332                  connection = session.get(Connection, backup.connection_id) if backup else None
+1333                  if (
+1334                      not backup
+1335                      or required[purpose] not in backup.capabilities
+1336                      or not connection
+1337                      or not connection.enabled
+1338                      or not connection.allow_fallback
+1339                  ):
+1340                      raise ValueError("备用模型能力不匹配或未授权备用数据发送")
+1341              row = session.get(Route, purpose)
+1342              if row:
+1343                  row.model_id, row.fallback_ids = body.model_id, body.fallback_ids
+1344              else:
+1345                  row = Route(purpose=purpose, **body.model_dump(exclude={"expected_revision"}))
+1346                  session.add(row)
+1347              return {**record(row), "configuration_revision": bump_model_configuration(session)}
+1348  
+1349      @app.get("/api/wiki")
+1350      def wiki_list(category_id: str | None = None):
+

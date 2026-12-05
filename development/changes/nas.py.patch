@@ -1,0 +1,301 @@
+# 2026-12-04T04:34:37.806Z
+*** Begin Patch
+*** Update File: backend/kb/nas.py
+@@
+                 managed = session.get(Setting, "nas_managed_paths")
+                 managed_paths = dict(managed.value) if managed else {}
++                deleted = session.get(Setting, "nas_deleted_paths")
++                deleted_paths = dict(deleted.value) if deleted else {}
+@@
+-                    ignored = previous.get("status") == "ignored" and same
++                    ignored = (previous.get("status") == "ignored" and same) or deleted_paths.get(relative) == checksum
+*** End Patch
+
+# 2026-12-04T04:45:27.954Z
+*** Begin Patch
+*** Update File: backend/kb/nas.py
+@@
+                     observed[relative] = {
+@@
+                         "observations": previous.get("observations", 0) + 1 if same else 1,
++                        "missing_observations": 0,
+@@
+             for path, old in entries.items():
+                 if path not in seen:
+                     observed[path] = {
+                         **old,
+                         "status": "missing",
+-                        "error": "原文件未发现；知识未下线",
++                        "missing_observations": old.get("missing_observations", 0) + 1,
++                        "error": "原文件未发现；连续三次确认后清理知识库记录",
+                     }
+@@
+             with transaction(self.factory) as session:
+@@
+                 else:
+                     session.add(Setting(name="nas_catalog", value=value))
++            # A healthy mount and three independent scans distinguish deletion from a
++            # transient read failure. Use the same cleanup path as an explicit delete.
++            remove = getattr(self, "delete_source", None)
++            if remove:
++                for entry in observed.values():
++                    if (entry["status"] == "missing"
++                            and entry.get("missing_observations", 0) >= 3
++                            and entry.get("source_id")):
++                        try:
++                            remove(entry["source_id"])
++                        except Exception as error:
++                            self.error(f"缺失资料清理失败：{type(error).__name__}")
+             if automatic and value["enabled"]:
+*** End Patch
+
+# 2026-12-04T04:48:43.167Z
+*** Begin Patch
+*** Update File: backend/kb/nas.py
+@@
+-                        except Exception as error:
+-                            self.error(f"缺失资料清理失败：{type(error).__name__}")
++                        except Exception as error:
++                            self.error(f"缺失资料清理失败：{type(error).__name__}: {error}")
+*** End Patch
+
+# 2026-12-05T04:44:21.527Z
+*** Begin Patch
+*** Update File: backend/kb/nas.py
+@@
+ import threading
++from collections import defaultdict
+ from datetime import datetime, timezone
++from pathlib import Path
+@@
+-from kb.database import transaction
++from kb.database import bump_revision, transaction
+@@
+     def scan(self, baseline=False, automatic=False):
+@@
+             if not state["initialized"] and not baseline:
+                 raise ValueError("请先初始化 NAS 目录")
+             entries = {key: dict(value) for key, value in state["entries"].items()}
++            scanned_at = datetime.now(timezone.utc).isoformat()
+@@
+                 registered = {}
+                 for source in session.scalars(select(Source)):
++                    if not Path(source.origin).is_absolute():
++                        continue
++                    try:
++                        relative = str(self.storage.resolve(source.origin).relative_to(self.storage.root.resolve()))
++                    except ValueError:
++                        continue
++                    if not Path(relative).is_relative_to("raw"):
++                        continue
+                     version = session.scalar(
+@@
+                     )
+                     if version:
+-                        registered[source.origin] = {
++                        published = session.get(Version, source.current_version_id) if source.current_version_id else version
++                        registered[relative] = {
+                             "source_id": source.id,
+                             "imported_sha256": version.checksum,
++                            "published_sha256": published.checksum if published else version.checksum,
+                             "historical": False,
+                             "category_id": source.category_id,
+@@
+-                        **registered.get(str(path), {}),
+@@
+                         **entries.get(relative, {}),
++                        **registered.get(relative, {}),
+@@
+                         "mtime_ns": stat.st_mtime_ns,
++                        "first_seen": previous.get("first_seen") or (
++                            state.get("last_scan", scanned_at) if relative in entries else scanned_at
++                        ),
+                         "historical": previous.get("historical", baseline),
+                         "observations": previous.get("observations", 0) + 1 if same else 1,
+                         "missing_observations": 0,
++                        "missing_since": None,
+@@
+-            for path, old in entries.items():
++            for path, old in {**registered, **entries}.items():
+                 if path not in seen:
++                    current = registered.get(path, {})
+                     observed[path] = {
+                         **old,
++                        **current,
++                        "path": path,
++                        "bytes": old.get("bytes", 0),
++                        "sha256": old.get("sha256", current.get("imported_sha256", "")),
++                        "observations": old.get("observations", 0),
+                         "status": "missing",
+                         "missing_observations": old.get("missing_observations", 0) + 1,
+-                        "error": "原文件未发现；连续三次确认后清理知识库记录",
++                        "missing_since": old.get("missing_since") or scanned_at,
++                        "error": "原文件暂未发现，已保留版本和快照" if path in registered else "文件暂未发现",
+                     }
++            moves = self.detect_moves(observed, registered)
+             value = {
+@@
+-                "last_scan": datetime.now(timezone.utc).isoformat(),
++                "last_scan": scanned_at,
+@@
+             }
+             with transaction(self.factory) as session:
++                self.update_availability(session, observed, registered, moves)
+                 managed = session.get(Setting, "nas_managed_paths")
+@@
+-            # A healthy mount and three independent scans distinguish deletion from a
+-            # transient read failure. Use the same cleanup path as an explicit delete.
+-            remove = getattr(self, "delete_source", None)
+-            if remove:
+-                for entry in observed.values():
+-                    if (entry["status"] == "missing"
+-                            and entry.get("missing_observations", 0) >= 3
+-                            and entry.get("source_id")):
+-                        try:
+-                            remove(entry["source_id"])
+-                        except Exception as error:
+-                            self.error(f"缺失资料清理失败：{type(error).__name__}: {error}")
+             if automatic and value["enabled"]:
+@@
+             return self.state()
+ 
++    @staticmethod
++    def detect_moves(observed, registered):
++        missing_by_hash = defaultdict(list)
++        candidates_by_hash = defaultdict(list)
++        for path, entry in observed.items():
++            if path in registered and entry["status"] == "missing":
++                if entry["published_sha256"] == entry["imported_sha256"]:
++                    missing_by_hash[entry["published_sha256"]].append(entry)
++            elif (entry["status"] == "pending" and not entry.get("historical")
++                  and not entry.get("source_id") and entry["sha256"]):
++                candidates_by_hash[entry["sha256"]].append(entry)
++
++        moves = {}
++        for checksum, missing in missing_by_hash.items():
++            candidates = [entry for entry in candidates_by_hash[checksum]
++                          if any(entry["first_seen"] >= old["missing_since"] for old in missing)]
++            for entry in candidates:
++                entry["status"] = "move_pending"
++                entry["error"] = "检测到同内容文件，等待下一次健康扫描确认移动"
++            if not candidates:
++                continue
++            if len(missing) != 1 or len(candidates) != 1:
++                for entry in candidates:
++                    entry["status"] = "move_conflict"
++                    entry["error"] = "同内容有多个可能的对应路径，请保留正确原件后重新扫描"
++                continue
++            candidate = candidates[0]
++            if candidate["observations"] >= 2:
++                moves[missing[0]["path"]] = candidate["path"]
++        return moves
++
++    def update_availability(self, session, observed, registered, moves):
++        changed = False
++        for path, owner in sorted(registered.items(), key=lambda item: item[1]["source_id"]):
++            entry = observed.get(path)
++            if not entry:
++                continue
++            source = session.scalar(select(Source).where(Source.id == owner["source_id"]).with_for_update())
++            if not source:
++                continue
++            if path in moves:
++                target = moves[path]
++                candidate = observed[target]
++                source.origin = str(self.storage.root.resolve() / target)
++                candidate.update(owner, status="imported", error="已识别移动，保留原资料与版本",
++                                 category_name=entry.get("category_name", candidate.get("category_name")))
++                observed.pop(path)
++                entry = candidate
++            if entry["status"] == "missing" and entry["missing_observations"] >= 3:
++                entry["error"] = "已暂停默认检索，原文快照和历史记录可继续查证"
++                if not source.nas_missing:
++                    source.nas_missing = True
++                    changed = True
++            elif (source.nas_missing and entry["status"] in {"imported", "pending"}
++                  and entry["sha256"] == owner["published_sha256"]):
++                source.nas_missing = False
++                changed = True
++        if changed:
++            bump_revision(session)
++
+*** End Patch
+
+# 2026-12-05T04:52:01.587Z
+*** Begin Patch
+*** Update File: backend/kb/nas.py
+@@
+                 managed = session.get(Setting, "nas_managed_paths")
+                 managed_paths = dict(managed.value) if managed else {}
++                managed_versions = {
++                    (owner["source_id"], Path(path).parent.name)
++                    for path, owner in managed_paths.items() if isinstance(owner, dict)
++                }
+                 deleted = session.get(Setting, "nas_deleted_paths")
+                 deleted_paths = dict(deleted.value) if deleted else {}
+                 registered = {}
++                replaced = set()
+                 for source in session.scalars(select(Source)):
+                     if not Path(source.origin).is_absolute():
+                         continue
++                    if (source.id, source.current_version_id) in managed_versions:
++                        if source.nas_missing:
++                            replaced.add(source.id)
++                        continue
+@@
+-                self.update_availability(session, observed, registered, moves)
++                self.update_availability(session, observed, registered, moves, replaced)
+@@
+-    def update_availability(self, session, observed, registered, moves):
++    def update_availability(self, session, observed, registered, moves, replaced):
+         changed = False
++        for source_id in sorted(replaced):
++            source = session.scalar(select(Source).where(Source.id == source_id).with_for_update())
++            if source and source.nas_missing:
++                source.nas_missing = False
++                changed = True
+         for path, owner in sorted(registered.items(), key=lambda item: item[1]["source_id"]):
+@@
+             source = session.scalar(select(Source).where(Source.id == owner["source_id"]).with_for_update())
+             if not source:
+                 continue
++            current = session.get(Version, source.current_version_id) if source.current_version_id else None
++            if current and current.checksum != owner["published_sha256"]:
++                continue
+*** End Patch
+
+# 2026-12-05T04:52:36.411Z
+*** Begin Patch
+*** Update File: backend/kb/nas.py
+@@
+-                replaced = set()
++                replaced = {}
+@@
+-                            replaced.add(source.id)
++                            replaced[source.id] = source.current_version_id
+@@
+-        for source_id in sorted(replaced):
++        for source_id, version_id in sorted(replaced.items()):
+@@
+-            if source and source.nas_missing:
++            if source and source.nas_missing and source.current_version_id == version_id:
+*** End Patch
+
+# 2026-12-05T12:28:07.996Z
+*** Begin Patch
+*** Update File: backend/kb/nas.py
+@@
+-from kb.categories import matching_category, require_category
++from kb.categories import can_upload_to_category, matching_category, require_category
+@@
+                 category_bindings = {}
++                upload_categories = set()
+                 for category in session.scalars(select(Category)):
+                     category_bindings[category.id] = category.name
++                    if can_upload_to_category(category):
++                        upload_categories.add(category.id)
+@@
+-                        and entry.get("category_id") not in {None, "unclassified"}
++                        and entry.get("category_id") in upload_categories
+*** End Patch
+

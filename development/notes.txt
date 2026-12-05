@@ -1,0 +1,23 @@
+知序源码恢复记录 · 2026-12-05
+
+editor-history
+  Trae 本地历史中的 2026-11-09 快照，共 41 个文件。包含前后端、启动脚本与测试。
+  使用临时 SQLite 和 NAS 目录执行现有测试，75 项通过。未执行连接 PostgreSQL 的测试。
+
+frontend-source
+  来自仍在运行的 Vite、Chrome 缓存与开发历史的较新前端源码。
+  组件来自不同时间点。index.html 和 tsconfig.json 取自 Trae 快照。
+  Vite 打包已通过，产物在 frontend-build-reconstructed。
+  依赖锁文件已重新生成。缺少较新版 src/types.ts，完整的 TypeScript 类型检查尚未恢复。
+
+source-from-development-history
+  2026-12-04 至 2026-12-05 的新增文件、部分后端模块和脚本。
+  Python 文件通过语法解析。较新版 backend/kb/app.py 和 experience.py 仍缺少完整源码。
+
+browser-history
+  Chrome 缓存里的原始源码副本，用于保留组件的其他版本。
+
+临时运行入口
+  http://127.0.0.1:5174/ 使用重新打包的前端和仍在运行的原后端。
+  重开入口可运行 node serve-recovered.mjs，依赖原后端继续在 127.0.0.1:8766 运行。
+  前端原始构建保存在 frontend-build-1342，可以用 node serve-recovered.mjs --original 启动。

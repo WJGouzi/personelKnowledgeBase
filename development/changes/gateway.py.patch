@@ -1,0 +1,56 @@
+# 2026-12-05T10:12:22.101Z
+*** Begin Patch
+*** Update File: backend/kb/gateway.py
+@@
+ from sqlalchemy.exc import SQLAlchemyError
+ 
++from kb.costs import calculate_cost, filter_usage, normalize_usage, settings_for
+ from kb.database import model_configuration_state
+@@
+-        started, status, usage = time.monotonic(), 0, {}
++        started, status, usage, rate = time.monotonic(), 0, {}, None
+@@
+                 if config.get("fallback") and not connection.allow_fallback:
+                     raise ProviderError("备用平台授权已撤回，禁止发送资料")
++                rate = settings_for(session).rates.get(config["id"])
+@@
+-                reported = result.get("usage", {}) if isinstance(result, dict) else {}
+-                if not isinstance(reported, dict):
+-                    reported = {}
+-                usage = {
+-                    key: value
+-                    for key, value in reported.items()
+-                    if key
+-                    in {
+-                        "input_tokens",
+-                        "output_tokens",
+-                        "prompt_tokens",
+-                        "completion_tokens",
+-                        "total_tokens",
+-                    }
+-                    and isinstance(value, int)
+-                }
++                usage = filter_usage(result.get("usage")) if isinstance(result, dict) else {}
+@@
+-                    session.add(ModelCallContext(call_id=call.id, details=self.describe(config)))
++                    counts = normalize_usage(usage, endpoint)
++                    cost = calculate_cost(rate, counts, int(200 <= status < 300)) if usage or 200 <= status < 300 else None
++                    session.add(ModelCallContext(call_id=call.id, details={
++                        **self.describe(config), "token_buckets": counts, "cost": cost,
++                    }))
+*** End Patch
+
+# 2026-12-05T10:12:59.733Z
+*** Begin Patch
+*** Update File: backend/kb/gateway.py
+@@
+                 job_id=execution.get("job_id"),
+                 execution_id=execution.get("id"),
++                operation_id=execution.get("operation_id"),
++                conversation_id=execution.get("conversation_id"),
+@@
+                     "execution_id",
++                    "operation_id",
++                    "conversation_id",
+*** End Patch
+
